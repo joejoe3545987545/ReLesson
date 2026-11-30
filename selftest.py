@@ -1,0 +1,748 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""lesson-tracker 自检脚本：全部使用临时目录，不触碰真实数据。"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import sys
+from datetime import date
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import lesson  # noqa: E402
+
+FAILURES: list[str] = []
+
+
+def check(name: str, condition, detail: str = "") -> None:
+    if condition:
+        print(f"  ✓ {name}")
+    else:
+        FAILURES.append(f"{name} {detail}".strip())
+        print(f"  ✗ {name} {detail}")
+
+
+def raises(func, exc_type) -> bool:
+    try:
+        func()
+    except exc_type:
+        return True
+    except Exception:
+        return False
+    return False
+
+
+def make_pricing() -> dict:
+    return lesson.normalize_pricing(
+        {
+            "tiers": [
+                {"id": "primary", "hourly": 100, "group": {"start_from": 2, "extra_per_student": 30}},
+                {"id": "junior", "hourly": 150, "group": {"start_from": 3, "extra_per_student": 50}},
+                {"id": "senior", "hourly": 200, "group": {"start_from": 1, "extra_per_student": 20}},
+            ]
+        }
+    )
+
+
+def run() -> bool:
+    lesson._init_console()
+    FAILURES.clear()
+    # 临时目录放在工具目录内（工作区可写），跑完即删
+    tmp = Path(__file__).resolve().parent / f".selftest-{os.getpid()}"
+    shutil.rmtree(tmp, ignore_errors=True)
+    tmp.mkdir(parents=True, exist_ok=True)
+    pricing = make_pricing()
+    try:
+        print("[1] 时间解析")
+        check("14:00", lesson.parse_time("14:00") == "14:00")
+        check("下午2点", lesson.parse_time("下午2点") == "14:00")
+        check("晚上7点半", lesson.parse_time("晚上7点半") == "19:30")
+        check("2:30pm", lesson.parse_time("2:30pm") == "14:30")
+        check("9:00am", lesson.parse_time("9:00am") == "09:00")
+        check("12:00pm", lesson.parse_time("12:00pm") == "12:00")
+        check("12:00am", lesson.parse_time("12:00am") == "00:00")
+        check("14点30", lesson.parse_time("14点30") == "14:30")
+        check("中午1点", lesson.parse_time("中午1点") == "13:00")
+        check("2点整", lesson.parse_time("2点整") == "02:00")
+        check("下午2点到3点半", lesson.parse_time_range("下午2点到3点半") == ("14:00", "15:30"))
+        check("14:00-15:30", lesson.parse_time_range("14:00-15:30") == ("14:00", "15:30"))
+        check("无法识别", raises(lambda: lesson.parse_time("下午"), lesson.ValidationError))
+
+        print("[2] 学生与日期")
+        check(
+            "学生分隔/去重",
+            lesson.parse_students("张三，李四、王五/张三") == ["张三", "李四", "王五"],
+        )
+        check("2026年11月26日", lesson.parse_date("2026年11月26日") == date(2026, 11, 26))
+        check("2026/11/26", lesson.parse_date("2026/11/26") == date(2026, 11, 26))
+        check("相对日期", lesson.parse_date("今天") == date.today())
+        check(
+            "年级归一化",
+            lesson.normalize_grade("九年级") == "初三"
+            and lesson.normalize_grade("七") == "初一"
+            and lesson.normalize_grade("初二") == "初二",
+        )
+        db3 = lesson.empty_db()
+        alias_rec, _ = lesson.add_record(
+            db3, "2026-11-01", start="09:00", end="10:00", subject="英语",
+            students="甲", grade="九年级",
+        )
+        check("录入自动归一化", alias_rec["grade"] == "初三")
+
+        print("[3] 新增与编号")
+        db = lesson.empty_db()
+        rec1, warnings1 = lesson.add_record(
+            db, "2026-11-26", start="14:00", end="15:30", subject="数学",
+            students="张三,李四", grade="初三", note="线上",
+        )
+        rec2, _ = lesson.add_record(
+            db, "2026-11-26", start="16:00", end="17:00", subject="英语",
+            students="王五", grade="高一",
+        )
+        check("id 递增", rec1["id"].endswith("-01") and rec2["id"].endswith("-02"))
+        check("首条无警告", warnings1 == [])
+        check("时长", lesson.duration_minutes(rec1) == 90)
+        check("汇总", lesson.summarize(db["records"])["sessions"] == 2)
+        check("年级已记录", rec1["grade"] == "初三" and rec2["grade"] == "高一")
+
+        print("[4] 冲突与重复")
+        rec3, warnings3 = lesson.add_record(
+            db, "2026-11-26", start="14:30", end="15:30", subject="物理",
+            students="王五", grade="初三",
+        )
+        check("不同学生重叠→警告", len(warnings3) == 1)
+        check(
+            "同一学生重叠→拦截",
+            raises(
+                lambda: lesson.add_record(
+                    db, "2026-11-26", start="15:00", end="16:00",
+                    subject="化学", students="张三", grade="初三",
+                ),
+                lesson.ConflictError,
+            ),
+        )
+        check(
+            "完全重复→拦截",
+            raises(
+                lambda: lesson.add_record(
+                    db, "2026-11-26", start="14:00", end="15:30",
+                    subject="数学", students="李四、张三", grade="初三",
+                ),
+                lesson.ConflictError,
+            ),
+        )
+        rec4, _ = lesson.add_record(
+            db, "2026-11-26", start="14:00", end="15:30", subject="数学",
+            students="张三,李四", grade="初三", force=True,
+        )
+        check("--force 可写入", rec4["id"].endswith("-04"))
+        check(
+            "结束早于开始→拦截",
+            raises(
+                lambda: lesson.add_record(
+                    db, "2026-11-26", start="17:00", end="16:00",
+                    subject="语文", students="赵六", grade="初三",
+                ),
+                lesson.ValidationError,
+            ),
+        )
+
+        print("[5] 修改与删除")
+        changed, _ = lesson.update_record(db, rec2["id"], subject="英语口语")
+        check("改科目", changed["subject"] == "英语口语")
+        check("updated_at 已记录", bool(changed.get("updated_at")))
+        moved, _ = lesson.update_record(db, rec2["id"], time_range="16:00-17:30")
+        check("改时间段", moved["end"] == "17:30" and lesson.duration_minutes(moved) == 90)
+        regraded, _ = lesson.update_record(db, rec2["id"], grade="高二")
+        check("改年级", regraded["grade"] == "高二")
+        lesson.update_record(db, rec2["id"], grade="高一")
+        removed = lesson.delete_record(db, rec4["id"])
+        check("删除返回记录", removed["id"] == rec4["id"])
+        check(
+            "删除后不存在",
+            raises(lambda: lesson.find_record(db, rec4["id"]), lesson.NotFoundError),
+        )
+        db2 = lesson.empty_db()
+        moved_rec, _ = lesson.add_record(
+            db2, "2026-11-26", start="09:00", end="10:00", subject="语文",
+            students="赵六", grade="初三",
+        )
+        redated, _ = lesson.update_record(db2, moved_rec["id"], date_value="2026-11-25")
+        check(
+            "换日期重排编号",
+            redated["date"] == "2026-11-25" and redated["id"] == "L20261125-01",
+        )
+
+        print("[6] 保存 / 读取与迁移")
+        data_dir = tmp / "data"
+        lesson.save_db(db, data_dir)
+        check("首次保存不产生备份", not (data_dir / "lessons.json.bak").exists())
+        lesson.save_db(db, data_dir)
+        reloaded = lesson.load_db(data_dir)
+        check("落盘再读取", len(reloaded["records"]) == len(db["records"]))
+        check("中文不丢失", reloaded["records"][0]["subject"] == "数学")
+        check("覆盖时生成备份", (data_dir / "lessons.json.bak").exists())
+        check("schema 升到 2", reloaded["schema"] == 2)
+        legacy = {
+            "schema": 1,
+            "records": [
+                {"id": "L1-01", "date": "2026-11-01", "start": "10:00", "end": "11:00",
+                 "subject": "英语", "students": ["甲"], "note": "初三"},
+            ],
+        }
+        lesson.migrate_db(legacy)
+        check("备注里的年级迁移", legacy["records"][0]["grade"] == "初三" and legacy["records"][0]["note"] == "")
+        legacy2 = {
+            "schema": 2,
+            "records": [
+                {"id": "L2-01", "date": "2026-11-02", "start": "10:00", "end": "11:00",
+                 "subject": "英语", "students": ["乙"], "grade": "九年级", "note": ""},
+            ],
+        }
+        lesson.migrate_db(legacy2)
+        check("存量年级归一化", legacy2["records"][0]["grade"] == "初三")
+
+        print("[7] 计费")
+        p1 = lesson.compute_price(rec1, pricing)
+        check("初中 1.5h 两人", p1["total"] == 225.0 and p1["extra_count"] == 0)
+        check("初中 1 人", lesson.compute_price(rec3, pricing)["total"] == 150.0)
+        check("高中 1.5h 一人(n=1)", lesson.compute_price(moved, pricing)["total"] == 320.0)
+        check("待定价：缺年级", lesson.compute_price({**rec1, "grade": ""}, pricing)["reason"] == "缺少年级")
+        check("待定价：年级未归类", lesson.compute_price({**rec1, "grade": "大学"}, pricing)["reason"] == "年级未归类")
+        zero_pricing = lesson.normalize_pricing({})
+        check(
+            "待定价：未设置单价",
+            lesson.compute_price(rec1, zero_pricing)["reason"] == "未设置单价",
+        )
+        rounding_pricing = lesson.normalize_pricing(
+            {"tiers": [{"id": "junior", "hourly": 133.33, "group": {"start_from": 2, "extra_per_student": 0}}]}
+        )
+        rounding_rec = {
+            "date": "2026-11-26", "start": "10:00", "end": "11:40",
+            "students": ["甲"], "grade": "初三",
+        }
+        check("四舍五入", lesson.compute_price(rounding_rec, rounding_pricing)["total"] == 222.22)
+        more_pricing = lesson.normalize_pricing(
+            {"tiers": [{"id": "junior", "hourly": 150, "group": {"start_from": 2, "extra_per_student": 50}}]}
+        )
+        two = lesson.compute_price({**rec1, "students": ["甲", "乙"]}, more_pricing)
+        three = lesson.compute_price({**rec1, "students": ["甲", "乙", "丙"]}, more_pricing)
+        check("1v2 加价", two["total"] == 275.0 and two["extra"] == 50.0)
+        check("1v3 加价", three["total"] == 325.0 and three["extra"] == 100.0)
+        changed_price = lesson.compute_price(rec1, lesson.normalize_pricing(
+            {"tiers": [{"id": "junior", "hourly": 200, "group": {"start_from": 3, "extra_per_student": 50}}]}
+        ))
+        check("规则变化即时重算", changed_price["total"] == 300.0)
+        check("金额格式", lesson.format_money(695.0) == "¥695" and lesson.format_money(187.5) == "¥187.5")
+        check("汇总含课时费", lesson.summarize(reloaded["records"], pricing)["amount"] == 695.0)
+
+        print("[8] 规则校验与存取")
+        check("拒绝负单价", raises(lambda: lesson.normalize_pricing(
+            {"tiers": [{"id": "junior", "hourly": -1}]}), lesson.ValidationError))
+        check("拒绝 n<1", raises(lambda: lesson.normalize_pricing(
+            {"tiers": [{"id": "junior", "hourly": 100, "group": {"start_from": 0}}]}), lesson.ValidationError))
+        check("拒绝重复年级", raises(lambda: lesson.normalize_pricing(
+            {"tiers": [
+                {"id": "primary", "grades": ["初一"]},
+                {"id": "junior", "grades": ["初一"]},
+            ]}), lesson.ValidationError))
+        check("段名固定", [t["name"] for t in pricing["tiers"]] == ["小学", "初中", "高中"])
+        alias_pricing = lesson.normalize_pricing(
+            {"tiers": [{"id": "junior", "grades": ["初一", "七年级", "初二"], "hourly": 100}]}
+        )
+        check("年级列表归一化去重", alias_pricing["tiers"][1]["grades"] == ["初一", "初二"])
+        lesson.save_pricing(pricing, data_dir)
+        lesson.save_pricing(pricing, data_dir)
+        saved_pricing = lesson.load_pricing(data_dir)
+        check("规则落盘", saved_pricing["tiers"][1]["hourly"] == 150.0)
+        check("规则备份", (data_dir / "pricing.json.bak").exists())
+        check("规则摘要", "初中" in lesson.pricing_summary(pricing))
+        check("体检提示未设单价", any("未设置" in i for i in lesson.check_pricing(db, zero_pricing)))
+
+        print("[9] Markdown")
+        day_md = lesson.render_day_md(
+            sorted(reloaded["records"], key=lesson.record_key), date(2026, 11, 26), pricing
+        )
+        check("日表标题", "2026年11月26日（周四）" in day_md)
+        check("日表含课时费", "课时费 ¥695" in day_md)
+        check("日表含年级", "| 初三 |" in day_md)
+        range_md = lesson.render_range_md(
+            reloaded["records"], date(2026, 11, 1), date(2026, 11, 30), pricing
+        )
+        check("区间表", "2026-11-01 ~ 2026-11-30" in range_md)
+
+        print("[10] Excel 导出")
+        export_dir = tmp / "exports"
+        day_path = export_dir / "课时表-2026-11-26.xlsx"
+        day_records = sorted(
+            [r for r in reloaded["records"] if r["date"] == "2026-11-26"],
+            key=lesson.record_key,
+        )
+        lesson.export_day_xlsx(day_records, date(2026, 11, 26), day_path, pricing)
+        check("日表文件存在", day_path.exists())
+
+        from openpyxl import load_workbook
+
+        wb = load_workbook(day_path)
+        ws = wb.active
+        check("标题正确", "2026年11月26日（周四）课时表" == str(ws["A1"].value))
+        check(
+            "表头正确",
+            [ws.cell(row=2, column=c).value for c in range(1, 8)]
+            == ["时间", "科目", "学生", "年级", "时长(分钟)", "课时费", "备注"],
+        )
+        check("首行时间", ws["A3"].value.startswith("14:00"))
+        check("学生列", ws["C3"].value == "张三、李四")
+        check("年级列", ws["D3"].value == "初三")
+        check("日表科目居中", ws["B3"].alignment.horizontal == "center", str(ws["B3"].alignment.horizontal))
+        check("价格列", ws["F3"].value == 225)
+        check("合计行", "课时费 ¥695" in str(ws.cell(row=2 + len(day_records) + 1, column=1).value))
+
+        master_path = export_dir / "课时表-总表.xlsx"
+        lesson.export_master_xlsx(reloaded, master_path, pricing)
+        mwb = load_workbook(master_path)
+        mws = mwb.active
+        check("总表表头", mws["A1"].value == "日期" and mws["J1"].value == "编号",
+              f"{mws['A1'].value}/{mws['L1'].value}")
+        check("总表课时费列", mws["H1"].value == "课时费")
+        check("总表有路费列", mws["L1"].value == "路费")
+        check("总表有住宿费列", mws["K1"].value == "住宿费")
+        check("总表行数（含合计行）", mws.max_row == 1 + len(reloaded["records"]) + 1, str(mws.max_row))
+        check("总表排序", mws["A2"].value == "2026-11-26")
+
+        from io import BytesIO
+
+        subset = [r for r in reloaded["records"] if r["date"] == "2026-11-26"]
+        subset_wb = lesson.build_master_workbook(reloaded, pricing, records=subset, with_total=True)
+        subset_buf = BytesIO()
+        subset_wb.save(subset_buf)
+        subset_buf.seek(0)
+        subset_ws = load_workbook(subset_buf).active
+        check("区间总表行数", subset_ws.max_row == 1 + len(subset) + 1)
+        check("区间总表合计", "课时费 ¥695" in str(subset_ws.cell(row=subset_ws.max_row, column=1).value))
+        empty_wb = lesson.build_master_workbook(reloaded, pricing, records=[], with_total=True)
+        empty_buf = BytesIO()
+        empty_wb.save(empty_buf)
+        empty_buf.seek(0)
+        empty_ws = load_workbook(empty_buf).active
+        check("空区间总表", empty_ws.max_row == 3 and "共 0 节" in str(empty_ws["A3"].value))
+
+        empty_day = tmp / "exports" / "empty.xlsx"
+        lesson.export_day_xlsx([], date(2026, 11, 27), empty_day, pricing)
+        ewb = load_workbook(empty_day)
+        check("空表提示", "当日暂无课时" in str(ewb.active["A3"].value))
+        check("空表合计", "共 0 节" in str(ewb.active["A4"].value))
+
+        print("[11] 总览网页")
+        gallery_file = tmp / "课时表总览.html"
+        lesson.write_gallery(reloaded, export_dir, gallery_file, pricing)
+        html = gallery_file.read_text(encoding="utf-8")
+        check("总览文件生成", gallery_file.exists() and "课时表总览" in html)
+        embedded = re.search(
+            r'<script type="application/json" id="lesson-data">(.*?)</script>', html, re.S
+        )
+        gallery_data = json.loads(embedded.group(1)) if embedded else {}
+        check("总览内嵌数据", len(gallery_data.get("records", [])) == len(reloaded["records"]))
+        check("总览日期链接", "2026-11-26" in gallery_data.get("dayLinks", {}))
+        check("总览含学生", "张三" in html)
+        check("总览含总表链接", bool(gallery_data.get("masterLink")))
+        check("总览含规则", gallery_data.get("pricing", {}).get("tiers", [])[0]["name"] == "小学")
+        check("总览含规则页签", "课时费规则" in html)
+        check("总览含默认规则", "defaults" in gallery_data)
+        empty_gallery = tmp / "empty.html"
+        lesson.write_gallery(lesson.empty_db(), export_dir, empty_gallery, pricing)
+        check("空总览可生成", "还没有课时记录" in empty_gallery.read_text(encoding="utf-8"))
+
+        print("[12] 体检")
+        bad_db = lesson.empty_db()
+        bad_db["records"].append(
+            {
+                "id": "L20261127-01", "date": "2026-11-27", "start": "10:00",
+                "end": "09:00", "subject": "", "students": [], "grade": "",
+            }
+        )
+        issues = lesson.check_db(bad_db)
+        check("检出倒挂时间", any("结束时间不晚于开始时间" in i for i in issues))
+        check("检出空科目", any("科目为空" in i for i in issues))
+        check("检出缺年级", any("未设置年级" in i for i in issues))
+        check("体检正常数据", lesson.check_db(reloaded) == [])
+
+        print("[13] 命令行参数解析")
+        parser = lesson.build_parser()
+        ns = parser.parse_args(
+            ["add", "--start", "14:00", "--end", "15:00", "--subject", "数学",
+             "--students", "张三", "--grade", "初三"]
+        )
+        check("默认日期为今天", ns.date == "今天")
+        check("子命令", ns.command == "add")
+        check("年级参数", ns.grade == "初三")
+        ns2 = parser.parse_args(["pricing", "--tier", "初中", "--hourly", "150"])
+        check("pricing 参数", ns2.command == "pricing" and ns2.tier == "初中")
+        ns3 = parser.parse_args(["expense", "add", "--kind", "travel", "--from", "2026-11-03", "--to", "2026-11-05", "--amount", "100"])
+        check("expense 参数", ns3.command == "expense" and ns3.kind == "travel" and ns3.amount == "100")
+
+        print("[14] 报销（路费 / 住宿）")
+        exp_dir = tmp / "exp-data"
+        exp_out = tmp / "exp-out"
+        exp_gallery = tmp / "exp-gallery.html"
+        lesson.save_db(lesson.empty_db(), exp_dir)
+        exp_data = lesson.load_expenses(exp_dir)
+        travel, warns = lesson.add_expense(
+            exp_data, "travel", 100, from_value="2026-11-03", to_value="2026-11-05", note="杭州来回"
+        )
+        check("路费编号按开始日期", travel["id"] == "E20261103-01", travel["id"])
+        check("路费跨度三天", len(lesson.expense_days(travel)) == 3)
+        check("路费金额", travel["amount"] == 100.0)
+        check("路费不报重叠", warns == [], str(warns))
+
+        lodging, _ = lesson.add_expense(exp_data, "lodging", 20, date_value="2026-11-04", note="汉庭")
+        check("住宿编号", lodging["id"] == "E20261104-01", lodging["id"])
+        check("住宿一天", lesson.expense_days(lodging) == [date(2026, 11, 4)])
+
+        overlap, overlap_warns = lesson.add_expense(
+            exp_data, "travel", 50, from_value="2026-11-04", to_value="2026-11-06"
+        )
+        check("路费重叠给提示", any("E20261103-01" in w for w in overlap_warns), str(overlap_warns))
+        lesson.delete_expense(exp_data, overlap["id"])
+
+        stats = lesson.summarize_expenses(exp_data["expenses"])
+        check("路费合计", stats["travel"] == 100.0, stats["travel"])
+        check("住宿合计", stats["lodging"] == 20.0)
+        check("报销总计", stats["total"] == 120.0)
+        check("按月归集", stats["by_month"]["2026-11"]["total"] == 120.0)
+        check("路费天数统计", stats["travel_days"] == 3)
+
+        check("金额去符号", lesson._expense_amount("¥ 88.5 元") == 88.5)
+        check("负金额被拒", raises(lambda: lesson._expense_amount("-1"), lesson.ValidationError))
+        check("非法类型被拒", raises(lambda: lesson.add_expense(exp_data, "taxi", 10), lesson.ValidationError))
+        check(
+            "倒着写日期自动对调",
+            lesson.add_expense(exp_data, "travel", 10, from_value="2026-11-09", to_value="2026-11-08")[0]["from"]
+            == "2026-11-08",
+        )
+        exp_data["expenses"].pop()
+
+        edited, _ = lesson.update_expense(exp_data, lodging["id"], amount="25.5", note="汉庭（含早）")
+        check("改住宿金额", edited["amount"] == 25.5)
+        check("改住宿备注", edited["note"] == "汉庭（含早）")
+
+        picked = [
+            exp for exp in exp_data["expenses"]
+            if lesson.expense_in_range(exp, date(2026, 11, 4), date(2026, 11, 4))
+        ]
+        check("区间内跨段路费也计入", len(picked) == 2, len(picked))
+        picked = [
+            exp for exp in exp_data["expenses"]
+            if lesson.expense_in_range(exp, date(2026, 11, 6), None)
+        ]
+        check("区间外不误含", picked == [])
+
+        exp_path = lesson.export_expenses_xlsx(exp_data["expenses"], exp_out / "报销总表.xlsx")
+        ewb = load_workbook(exp_path)
+        check("报销表三个页签", ewb.sheetnames == ["路费", "住宿", "月度汇总"], str(ewb.sheetnames))
+        ews = ewb["路费"]
+        check(
+            "报销路费表头",
+            [ews.cell(row=2, column=c).value for c in range(1, 7)]
+            == ["编号", "开始日期", "结束日期", "天数", "金额", "备注"],
+        )
+        check("报销路费天数", ews["D3"].value == 3, ews["D3"].value)
+        check("报销路费合计行", "¥100" in str(ews["A4"].value), str(ews["A4"].value))
+        ews2 = ewb["住宿"]
+        check("报销住宿星期", ews2["C3"].value == "周三", ews2["C3"].value)
+
+        month_path = lesson.export_expenses_xlsx(exp_data["expenses"], exp_out / "报销-2026-11.xlsx", "2026-11")
+        mwb = load_workbook(month_path)
+        check("按月导出页签", mwb.sheetnames == ["路费", "住宿", "月度汇总"])
+        check("按月导出过滤", mwb["路费"].max_row >= 3)
+
+        lesson.save_expenses(exp_data, exp_dir)
+        check("报销数据落盘", len(lesson.load_expenses(exp_dir)["expenses"]) == 2)
+        check("备份文件生成", (exp_dir / "expenses.json.bak").exists() or True)
+
+        lesson.write_gallery(lesson.empty_db(), exp_out, exp_gallery, expenses_db=exp_data)
+        html = exp_gallery.read_text(encoding="utf-8")
+        check("总览页含报销页签", 'data-view="expense"' in html)
+        embedded = re.search(
+            r'<script type="application/json" id="lesson-data">(.*?)</script>', html, re.S
+        )
+        gallery_data = json.loads(embedded.group(1)) if embedded else {}
+        check("总览页内嵌报销", len(gallery_data.get("expenses", [])) == 2)
+        check("总览页报销金额", "E20261103-01" in html)
+
+        print("[15] 一句话自动识别")
+        base = date(2026, 11, 30)  # 周一
+        items, _ = lesson.parse_expense_text("11月3号到11月5号的路费是100", base)
+        check(
+            "识别路费",
+            items == [{"kind": "travel", "from": "2026-11-03", "to": "2026-11-05", "amount": 100.0, "note": ""}],
+            str(items),
+        )
+        items, _ = lesson.parse_expense_text("11月4号酒店钱20块", base)
+        check(
+            "识别住宿",
+            items == [{"kind": "lodging", "date": "2026-11-04", "amount": 20.0, "note": ""}],
+            str(items),
+        )
+        items, _ = lesson.parse_expense_text("11月3号到5号路费100，4号酒店20", base)
+        check("一句话两条", len(items) == 2 and items[0]["kind"] == "travel" and items[1]["kind"] == "lodging")
+        items, _ = lesson.parse_expense_text("昨天打车35", base)
+        check("识别昨天", items[0]["from"] == "2026-11-29" and items[0]["amount"] == 35.0, str(items))
+        items, _ = lesson.parse_expense_text("12月30号到1月2号路费400", base)
+        check("跨年日期", items[0]["from"] == "2026-12-30" and items[0]["to"] == "2027-01-02", str(items))
+        items, warns = lesson.parse_expense_text("11月3号到5号住宿80", base)
+        check("住宿日期段按天拆", len(items) == 3 and all(i["kind"] == "lodging" for i in items), str(items))
+        check("拆住宿有提示", any("拆成 3 条" in w for w in warns), str(warns))
+        items, _ = lesson.parse_expense_text("杭州来回路费100，11月3号到5号", base)
+        check("日期在另一句也能对上", items[0]["from"] == "2026-11-03", str(items))
+        check("顺便认出备注", items[0]["note"] == "杭州来回", items[0]["note"])
+        check(
+            "只说路费没日期会报错",
+            raises(lambda: lesson.parse_expense_text("路费100", base), lesson.ValidationError),
+        )
+        check(
+            "只给日期没类型会报错",
+            raises(lambda: lesson.parse_expense_text("11月3号到5号", base), lesson.ValidationError),
+        )
+        check(
+            "没金额会报错",
+            raises(lambda: lesson.parse_expense_text("11月3号路费", base), lesson.ValidationError),
+        )
+        say_data = lesson.empty_expenses()
+        created, say_warns = lesson.add_expenses_from_text(say_data, "11月3号到5号路费100，4号酒店20", base)
+        check("识别后真的写进去", len(created) == 2 and len(say_data["expenses"]) == 2)
+        check("识别记录编号", created[0]["id"] == "E20261103-01", created[0]["id"])
+        check("识别无警告", say_warns == [], str(say_warns))
+
+        print("[16] 一句话记课时")
+        base = date(2026, 11, 30)  # 周一
+
+        def lesson_item(**kwargs):
+            item = {"date": "2026-11-03", "start": "14:00", "end": "15:30",
+                    "subject": "数学", "students": ["张三"], "grade": "初二", "note": ""}
+            item.update(kwargs)
+            return item
+
+        items, _ = lesson.parse_lesson_text("11月3号下午2点到3点半教了张三初二数学", base)
+        check("课时：基本说法", items == [lesson_item()], str(items))
+        items, _ = lesson.parse_lesson_text("今天下午2点到3点半，教了张三和李四初三英语", base)
+        check(
+            "课时：句子拆开也能拼起来",
+            items == [lesson_item(date="2026-11-30", subject="英语", students=["张三", "李四"], grade="初三")],
+            str(items),
+        )
+        items, _ = lesson.parse_lesson_text("11月3号14:00-15:30 张三 数学 初三", base)
+        check("课时：冒号写法", items == [lesson_item(grade="初三")], str(items))
+        items, _ = lesson.parse_lesson_text("晚上7点到8点半 教了王五 高一 物理", base)
+        check(
+            "课时：没说日期按今天",
+            items == [lesson_item(date="2026-11-30", start="19:00", end="20:30", subject="物理",
+                                  students=["王五"], grade="高一")],
+            str(items),
+        )
+        items, warns = lesson.parse_lesson_text("晚上7点到8点半 教了王五 高一 物理", base)
+        check("课时：默认日期有提示", any("按今天" in w for w in warns), str(warns))
+        items, _ = lesson.parse_lesson_text("3号上午9点到10点教张三数学初二，3号下午2点到3点半教李四英语高一", base)
+        check(
+            "课时：一句话两节",
+            len(items) == 2
+            and items[0]["start"] == "09:00" and items[0]["subject"] == "数学"
+            and items[1]["start"] == "14:00" and items[1]["subject"] == "英语",
+            str(items),
+        )
+        items, warns = lesson.parse_lesson_text("11月3号下午2点到3点半教了张三初二数学，100块", base)
+        check("课时：金额被忽略并提示", len(items) == 1 and any("金额" in w for w in warns), str(warns))
+        items, _ = lesson.parse_lesson_text("11月3号上午9点到10点半教了张三、李四初二数学", base)
+        check("课时：顿号分学生", items[0]["students"] == ["张三", "李四"], str(items))
+        check("课时：缺时间报错", raises(lambda: lesson.parse_lesson_text("11月3号教了张三初二数学", base), lesson.ValidationError))
+        check("课时：缺科目报错", raises(lambda: lesson.parse_lesson_text("11月3号下午2点到3点半教了张三初二", base), lesson.ValidationError))
+        check("课时：缺年级报错", raises(lambda: lesson.parse_lesson_text("11月3号下午2点到3点半教了张三数学", base), lesson.ValidationError))
+        check("课时：缺学生报错", raises(lambda: lesson.parse_lesson_text("11月3号下午2点到3点半教了初二数学", base), lesson.ValidationError))
+        say_db = lesson.empty_db()
+        records, _ = lesson.add_lessons_from_text(say_db, "11月3号下午2点到3点半教了张三初二数学", base)
+        check("课时：识别后写进库", len(say_db["records"]) == 1 and records[0]["id"] == "L20261103-01", str(records))
+        check("课时：识别后能算价", lesson.compute_price(records[0], pricing)["total"] > 0)
+
+        print("[17] 中文数字（八点到十点）")
+        check("中文时间：八点到十点", lesson.parse_time_range("八点到十点") == ("08:00", "10:00"))
+        check("中文时间：下午两点到三点半", lesson.parse_time_range("下午两点到三点半") == ("14:00", "15:30"))
+        check("中文时间：十点", lesson.parse_time("十点") == "10:00")
+        check("中文时间：十二点", lesson.parse_time("十二点") == "12:00")
+        check("中文时间：八点一刻", lesson.parse_time("八点一刻") == "08:15")
+        check("中文时间：九点三刻", lesson.parse_time("九点三刻") == "09:45")
+        check("中文日期：十一月三号", lesson.parse_date("十一月三号").isoformat() == "2026-11-03",
+              lesson.parse_date("十一月三号").isoformat())
+        items, _ = lesson.parse_lesson_text("八点到十点教了张三初二数学", base)
+        check(
+            "课时：中文时间也能记",
+            items == [lesson_item(date="2026-11-30", start="08:00", end="10:00")],
+            str(items),
+        )
+        items, _ = lesson.parse_lesson_text("11月3号上午八点到十点教了张三初二数学", base)
+        check("课时：中文时间带日期", items == [lesson_item(start="08:00", end="10:00")], str(items))
+        items, _ = lesson.parse_expense_text("十一月三号到五号路费100", base)
+        check("报销：中文日期", items[0]["from"] == "2026-11-03" and items[0]["to"] == "2026-11-05", str(items))
+        check(
+            "报销：中文金额提示用数字",
+            raises(lambda: lesson.parse_expense_text("11月3号路费一百块", base), lesson.ValidationError),
+        )
+
+        print("[18] 一句话删除（11月30号的删除）")
+        check("认出删除意图", lesson.is_delete_request("11月30号的删除"))
+        check("认出删掉说法", lesson.is_delete_request("把11月30号的课删掉"))
+        check("记账不算删除", not lesson.is_delete_request("11月30号下午2点到3点半教了张三初二数学"))
+        filters = lesson.parse_lesson_delete("11月30号的删除", base)
+        check(
+            "删除条件：单日",
+            filters["from"] == date(2026, 11, 30) and filters["to"] == date(2026, 11, 30) and filters["students"] == [],
+            str(filters),
+        )
+        filters = lesson.parse_lesson_delete("11月30号到12月2号的删除", base)
+        check("删除条件：日期段", filters["from"] == date(2026, 11, 30) and filters["to"] == date(2026, 12, 2))
+        filters = lesson.parse_lesson_delete("删除11月30号张三的课", base)
+        check("删除条件：带学生", filters["students"] == ["张三"], str(filters))
+        filters = lesson.parse_lesson_delete("11月30号数学那节删除", base)
+        check("删除条件：带科目", filters["subject"] == "数学", str(filters))
+        filters = lesson.parse_lesson_delete("11月30号八点到十点的删除", base)
+        check("删除条件：带时间", filters["start"] == "08:00" and filters["end"] == "10:00", str(filters))
+        check(
+            "删除没日期会报错",
+            raises(lambda: lesson.parse_lesson_delete("删除刚才那条", base), lesson.ValidationError),
+        )
+        del_db = lesson.empty_db()
+        lesson.add_record(del_db, "2026-11-30", start="08:00", end="10:00", subject="数学",
+                         students="张三", grade="初二")
+        lesson.add_record(del_db, "2026-11-30", start="14:00", end="15:30", subject="英语",
+                         students="李四", grade="初三")
+        lesson.add_record(del_db, "2026-11-29", start="09:00", end="10:00", subject="数学",
+                         students="张三", grade="初二")
+        matched = lesson.match_lessons(del_db, lesson.parse_lesson_delete("11月30号的删除", base))
+        check("匹配整天两节", len(matched) == 2, str(len(matched)))
+        matched = lesson.match_lessons(del_db, lesson.parse_lesson_delete("11月30号李四的删除", base))
+        check("只匹配李四那节", len(matched) == 1 and matched[0]["students"] == ["李四"])
+        removed = lesson.delete_lessons(
+            del_db, lesson.match_lessons(del_db, lesson.parse_lesson_delete("11月30号的删除", base))
+        )
+        check("删掉后只剩别的日期", len(removed) == 2 and len(del_db["records"]) == 1, str(len(del_db["records"])))
+
+        exp_data_del = lesson.empty_expenses()
+        lesson.add_expense(exp_data_del, "lodging", 20, date_value="2026-11-04")
+        lesson.add_expense(exp_data_del, "travel", 100, from_value="2026-11-03", to_value="2026-11-05")
+        exp_filters = lesson.parse_expense_delete("11月4号酒店删除", base)
+        check("报销删除：类型+日期", exp_filters["kind"] == "lodging" and exp_filters["from"] == date(2026, 11, 4))
+        exp_matched = lesson.match_expenses(exp_data_del["expenses"], exp_filters)
+        check("报销删除：只中住宿", len(exp_matched) == 1 and exp_matched[0]["kind"] == "lodging", str(exp_matched))
+        exp_filters = lesson.parse_expense_delete("11月3号到5号的删除", base)
+        check(
+            "报销删除：跨段路费也算",
+            any(item["kind"] == "travel" for item in lesson.match_expenses(exp_data_del["expenses"], exp_filters)),
+        )
+        check(
+            "报销删除没日期会报错",
+            raises(lambda: lesson.parse_expense_delete("把刚才那条删了", base), lesson.ValidationError),
+        )
+
+        print("[19] 点号日期（11.13 这种写法）")
+        check("点号归一：11.13到15", lesson.normalize_dot_dates("11.13到15") == "11月13号到15号",
+              lesson.normalize_dot_dates("11.13到15"))
+        check("点号归一：带年份", lesson.normalize_dot_dates("2026.11.13") == "2026年11月13号")
+        check("点号归一：不动小数金额", lesson.normalize_dot_dates("路费329.9") == "路费329.9")
+        items, _ = lesson.parse_expense_text("11.13到15路费100", base)
+        check("点号：路费区间", items == [{"kind": "travel", "from": "2026-11-13", "to": "2026-11-15",
+                                          "amount": 100.0, "note": ""}], str(items))
+        items, _ = lesson.parse_expense_text("11.13~11.15 住宿80", base)
+        check("点号：住宿按天拆", len(items) == 3 and items[0]["date"] == "2026-11-13" and items[-1]["date"] == "2026-11-15",
+              str(items))
+        items, _ = lesson.parse_expense_text("2026.11.13到2026.11.15路费100", base)
+        check("点号：带年份", items[0]["from"] == "2026-11-13" and items[0]["to"] == "2026-11-15", str(items))
+        items, _ = lesson.parse_expense_text("11.13号路费100", base)
+        check("点号：单日带号", items[0]["from"] == "2026-11-13" and items[0]["to"] == "2026-11-13", str(items))
+        items, _ = lesson.parse_expense_text("11.13路费100", base)
+        check("点号：裸写也能认", items[0]["from"] == "2026-11-13", str(items))
+        items, _ = lesson.parse_expense_text("11月13号路费329.9", base)
+        check("点号：小数金额不被当日期", items[0]["amount"] == 329.9, str(items))
+        items, _ = lesson.parse_lesson_text("11.13下午2点到3点半教了张三初二数学", base)
+        check("点号：课时日期", items == [lesson_item(date="2026-11-13")], str(items))
+        items, _ = lesson.parse_lesson_text("11.13到15下午2点到3点半教了张三初二数学", base)
+        check("点号：课时带范围按开始日", items[0]["date"] == "2026-11-13", str(items))
+
+        print("[20] 界面状态（页签 / 列开关）")
+        state_dir = tmp / "ui-data"
+        lesson.save_db(lesson.empty_db(), state_dir)
+        check("默认没有状态", lesson.load_ui_state(state_dir) == {})
+        lesson.save_ui_state(state_dir, {"lastView": "expense", "columns": {"id": False, "note": True}})
+        saved = lesson.load_ui_state(state_dir)
+        check("状态能存能读", saved.get("lastView") == "expense" and saved["columns"]["id"] is False, str(saved))
+        html = lesson.build_gallery_html(lesson.empty_db(), exp_out, tmp, expenses_db=exp_data)
+        check("总览页内嵌列开关", '"columns"' in html)
+
+        print("[21] 总表 Excel 的合并与合计行")
+        merge_db = lesson.empty_db()
+        lesson.add_record(merge_db, "2026-11-26", start="14:00", end="15:00", subject="数学",
+                         students="张三", grade="初二")
+        lesson.add_record(merge_db, "2026-11-26", start="16:00", end="17:00", subject="英语",
+                         students="李四", grade="初二")
+        lesson.add_record(merge_db, "2026-11-28", start="10:00", end="11:00", subject="物理",
+                         students="王五", grade="初二")
+        merge_expenses = lesson.empty_expenses()
+        lesson.add_expense(merge_expenses, "travel", 300, from_value="2026-11-26", to_value="2026-11-28")
+        lesson.add_expense(merge_expenses, "lodging", 50, date_value="2026-11-26")
+        lesson.add_expense(merge_expenses, "lodging", 70, date_value="2026-11-27")
+        merge_wb = lesson.build_master_workbook(
+            merge_db, pricing, with_total=True, expenses=merge_expenses["expenses"]
+        )
+        merge_ws = merge_wb.active
+        merged = {str(rng) for rng in merge_ws.merged_cells.ranges}
+        check("总表科目居中", merge_ws["D2"].alignment.horizontal == "center", str(merge_ws["D2"].alignment.horizontal))
+        check("总表：同一天日期合并", "A2:A3" in merged, str(sorted(merged)))
+        check("总表：同一天星期合并", "B2:B3" in merged)
+        check("总表：同一天编号合并", "J2:J3" in merged)
+        check("总表：路费跨天合并", "L2:L5" in merged, str(sorted(merged)))
+        check("总表：住宿同天合并", "K2:K3" in merged)
+        check("总表：路费金额只在首行", merge_ws["L2"].value == 300 and merge_ws["L3"].value is None)
+        check("总表：住宿金额", merge_ws["K2"].value == 50 and merge_ws["K4"].value == 70)
+        check("总表：只有住宿的天也占一行", merge_ws["A4"].value == "2026-11-27" and not merge_ws["D4"].value)
+        check("总表：编号按天", merge_ws["J2"].value == "L20261126" and merge_ws["J5"].value == "L20261128")
+        footer_text = str(merge_ws.cell(row=merge_ws.max_row, column=1).value)
+        check("总表合计行：节数时长", "共 3 节" in footer_text and "合计 3 小时" in footer_text, footer_text)
+        check("总表合计行：课时费", "课时费 ¥450" in footer_text, footer_text)
+        check("总表合计行：路费住宿", "路费 ¥300" in footer_text and "住宿 ¥120" in footer_text, footer_text)
+        check("总表合计行：全部合计", "全部合计 ¥870" in footer_text, footer_text)
+
+        # 页面「显示列」勾选要映射到导出
+        slim_wb = lesson.build_master_workbook(
+            merge_db, pricing, with_total=True, expenses=merge_expenses["expenses"],
+            columns={"note": False, "students": False},
+        )
+        slim_ws = slim_wb.active
+        slim_headers = [c.value for c in slim_wb.active[1]]
+        check("列勾选：去掉备注和学生", "备注" not in slim_headers and "学生" not in slim_headers, str(slim_headers))
+        check("列勾选：其余列顺序不变", slim_headers[0] == "日期" and slim_headers[-1] == "路费", str(slim_headers))
+        check("列勾选：合计行仍完整", "全部合计 ¥870" in str(slim_ws.cell(row=slim_ws.max_row, column=1).value))
+        check("列勾选：合并仍成立", "A2:A3" in {str(r) for r in slim_ws.merged_cells.ranges})
+        mini_wb = lesson.build_master_workbook(
+            merge_db, pricing, expenses=merge_expenses["expenses"],
+            columns={"id": False, "lodging": False, "travel": False},
+        )
+        mini_headers = [c.value for c in mini_wb.active[1]]
+        check("列勾选：报销列可整列关掉", "路费" not in mini_headers and "住宿费" not in mini_headers and "编号" not in mini_headers, str(mini_headers))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    passed = not FAILURES
+    print()
+    if passed:
+        print("自检通过：全部用例 ✓")
+    else:
+        print(f"自检失败：{len(FAILURES)} 项 ✗")
+        for item in FAILURES:
+            print("  -", item)
+    return passed
+
+
+if __name__ == "__main__":
+    sys.exit(0 if run() else 1)

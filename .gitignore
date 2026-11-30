@@ -1,0 +1,10 @@
+# 真实数据（含学生姓名 / 金额）与导出文件不入库
+data/
+exports/
+*.bak
+__pycache__/
+*.pyc
+.selftest-*/
+# 临时文件
+~$*.xlsx
+.DS_Store
