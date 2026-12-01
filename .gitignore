@@ -3,6 +3,10 @@ data/
 exports/
 *.bak
 __pycache__/
+dist-backend/
+desktop/build/
+desktop/release/
+
 *.pyc
 .selftest-*/
 # 临时文件

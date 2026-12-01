@@ -17,6 +17,7 @@ extraResources:
       - "relesson-backend*"
 
 win:
+  signAndEditExecutable: false
   target:
     - target: nsis
       arch: [x64]
