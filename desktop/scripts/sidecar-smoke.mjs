@@ -1,0 +1,71 @@
+import { mkdtempSync, rmSync, existsSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { createRequire } from "node:module";
+
+const require = createRequire(import.meta.url);
+const here = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(here, "..");
+const backendModule = require(path.join(repoRoot, "dist", "main", "backend.js"));
+
+const tmp = mkdtempSync(path.join(tmpdir(), "relesson-smoke-"));
+const scriptPath = path.resolve(repoRoot, "..", "lesson.py");
+if (!existsSync(scriptPath)) {
+  console.error("找不到 lesson.py：", scriptPath);
+  process.exit(1);
+}
+
+const handle = await backendModule.startBackend({
+  scriptPath,
+  dataDir: path.join(tmp, "data"),
+  exportDir: path.join(tmp, "exports"),
+  galleryFile: path.join(tmp, "page.html"),
+});
+
+let failures = 0;
+const check = (name, ok, extra = "") => {
+  if (ok) {
+    console.log("  ok   " + name);
+  } else {
+    failures += 1;
+    console.log("  FAIL " + name + (extra ? " → " + extra : ""));
+  }
+};
+
+try {
+  const ping = await fetch(`${handle.baseUrl}/api/ping`, {
+    headers: { "X-ReLesson-Token": handle.token },
+  });
+  check("后端 ping", ping.ok, String(ping.status));
+
+  const denied = await fetch(`${handle.baseUrl}/api/ping`);
+  check("无令牌被拒", denied.status === 403, String(denied.status));
+
+  const add = await fetch(`${handle.baseUrl}/api/tool`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-ReLesson-Token": handle.token },
+    body: JSON.stringify({
+      name: "add_lesson_text",
+      arguments: { text: "11月26号下午2点到3点 数学 张三 初二" },
+    }),
+  });
+  const added = await add.json();
+  check("工具加课时", add.ok && added.ok && (added.records || []).length === 1, JSON.stringify(added).slice(0, 160));
+
+  const lessonsFile = path.join(tmp, "data", "lessons.json");
+  check("数据已落盘", existsSync(lessonsFile));
+  if (existsSync(lessonsFile)) {
+    const payload = JSON.parse(readFileSync(lessonsFile, "utf8"));
+    check("记录条数", (payload.records || []).length === 1, String((payload.records || []).length));
+  }
+} finally {
+  await handle.close();
+  rmSync(tmp, { recursive: true, force: true });
+}
+
+if (failures > 0) {
+  console.error(`\n${failures} 项失败`);
+  process.exit(1);
+}
+console.log("\nsidecar smoke 全过");

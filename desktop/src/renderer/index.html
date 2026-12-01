@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; frame-src http://127.0.0.1:*; style-src 'self' 'unsafe-inline'; img-src 'self' data:;"
+    />
+    <title>ReLesson</title>
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">ReLesson</div>
+      <div class="status" id="status">正在启动本地服务…</div>
+      <div class="actions">
+        <button id="reload" title="重新加载页面">刷新</button>
+        <button id="folders" title="打开数据目录">数据目录</button>
+      </div>
+    </header>
+    <main class="stage">
+      <iframe id="page" title="课时表"></iframe>
+      <div class="error" id="error" hidden>
+        <h2>本地服务没能启动</h2>
+        <pre id="error-text"></pre>
+        <p>可以点下面的按钮查看日志，或把日志发给我排查。</p>
+        <button id="open-log">打开日志</button>
+      </div>
+    </main>
+    <footer class="statusbar">
+      <span id="meta">—</span>
+    </footer>
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>

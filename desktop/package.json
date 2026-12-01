@@ -1,0 +1,21 @@
+{
+  "name": "relesson-desktop",
+  "productName": "ReLesson",
+  "version": "0.1.0",
+  "private": true,
+  "description": "ReLesson 课时/报销记录工具（Windows / macOS 桌面版）",
+  "main": "dist/main/index.js",
+  "scripts": {
+    "build:main": "tsc -p tsconfig.main.json",
+    "build:renderer": "vite build",
+    "build": "npm run build:main && npm run build:renderer",
+    "start": "npm run build && electron .",
+    "smoke": "npm run build:main && node scripts/sidecar-smoke.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "electron": "^33.2.0",
+    "typescript": "^5.7.2",
+    "vite": "^6.0.3"
+  }
+}
