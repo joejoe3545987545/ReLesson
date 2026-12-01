@@ -10,11 +10,15 @@
     "build:renderer": "vite build",
     "build": "npm run build:main && npm run build:renderer",
     "start": "npm run build && electron .",
-    "smoke": "npm run build:main && node scripts/sidecar-smoke.mjs"
+    "smoke": "npm run build:main && node scripts/sidecar-smoke.mjs && node scripts/chat-smoke.mjs",
+    "sidecar": "python scripts/build-sidecar.py",
+    "package:win": "npm run build && npx electron-builder --config electron-builder.yml --win --publish never",
+    "package:mac": "npm run build && npx electron-builder --config electron-builder.yml --mac --publish never"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",
-    "electron": "^33.2.0",
+    "electron": "28.0.0",
+    "electron-builder": "^25.1.8",
     "typescript": "^5.7.2",
     "vite": "^6.0.3"
   }

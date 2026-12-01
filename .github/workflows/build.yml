@@ -1,0 +1,95 @@
+name: Build ReLesson
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  test:
+    name: 测试（${{ matrix.os }}）
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-14]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 安装 Python 依赖
+        run: python -m pip install --upgrade pip openpyxl
+
+      - name: 后端自检
+        working-directory: lesson-tracker
+        run: python selftest.py
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: 生成总览页并跑前端测试
+        working-directory: lesson-tracker
+        shell: bash
+        run: |
+          python lesson.py gallery --data-dir data --export-dir exports --gallery-file "$RUNNER_TEMP/gallery.html"
+          export RE_LESSON_GALLERY="$RUNNER_TEMP/gallery.html"
+          for f in tests/*.mjs; do node "$f"; done
+
+  build:
+    name: 打包（${{ matrix.os }}）
+    needs: test
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: win
+          - os: macos-14
+            platform: mac
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 安装 PyInstaller
+        run: python -m pip install --upgrade pip openpyxl pyinstaller
+
+      - name: 构建 sidecar
+        working-directory: lesson-tracker/desktop
+        run: python scripts/build-sidecar.py
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: 安装前端依赖
+        working-directory: lesson-tracker/desktop
+        run: npm install --no-audit --no-fund
+
+      - name: 编译应用
+        working-directory: lesson-tracker/desktop
+        run: npm run build
+
+      - name: 打包安装文件
+        working-directory: lesson-tracker/desktop
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: npx electron-builder --config electron-builder.yml --${{ matrix.platform }} --publish never
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: ReLesson-${{ matrix.platform }}
+          path: |
+            lesson-tracker/desktop/release/*.exe
+            lesson-tracker/desktop/release/*.dmg
+            lesson-tracker/desktop/release/*.zip
+          if-no-files-found: warn

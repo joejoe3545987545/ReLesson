@@ -2,6 +2,8 @@ import { app, BrowserWindow, ipcMain, Menu, shell } from "electron";
 import { appendFileSync, mkdirSync } from "node:fs";
 import path from "node:path";
 import { BackendHandle, defaultDirs, pageUrl, startBackend } from "./backend";
+import { ChatMessage, runChat } from "./chat";
+import { SettingsStore } from "./settings";
 
 app.setName("ReLesson");
 
@@ -11,6 +13,7 @@ mkdirSync(path.join(userData, "logs"), { recursive: true });
 
 let mainWindow: BrowserWindow | null = null;
 let backend: BackendHandle | null = null;
+const settings = new SettingsStore(userData);
 
 function log(line: string): void {
   const text = `[${new Date().toISOString()}] ${line}`;
@@ -149,6 +152,34 @@ ipcMain.handle("backend:info", async () => {
   }
   return { ready: false, userData, logFile: dirs.logFile };
 });
+
+ipcMain.handle("settings:get", async () => settings.summary());
+
+ipcMain.handle("settings:save", async (_event, input: { baseUrl?: string; model?: string; apiKey?: string }) => {
+  return settings.save(input || {});
+});
+
+ipcMain.handle("settings:clear-key", async () => settings.clearKey());
+
+ipcMain.handle(
+  "chat:send",
+  async (_event, payload: { id: string; text: string; history: ChatMessage[] }) => {
+    if (!backend) return { ok: false, error: "本地服务还没就绪，稍等一下再试" };
+    const id = payload?.id || "-";
+    try {
+      const result = await runChat(
+        { backendBase: backend.baseUrl, token: backend.token, settings },
+        Array.isArray(payload?.history) ? payload.history : [],
+        String(payload?.text || ""),
+        (status) => mainWindow?.webContents.send("chat:status", { id, text: status }),
+      );
+      mainWindow?.webContents.send("data:changed");
+      return { ok: true, ...result };
+    } catch (error) {
+      return { ok: false, error: String(error) };
+    }
+  },
+);
 
 ipcMain.handle("dialog:reveal", async (_event, target: string) => {
   if (typeof target === "string" && target.startsWith(userData)) {

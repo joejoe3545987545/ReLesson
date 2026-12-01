@@ -16,20 +16,56 @@
       <div class="actions">
         <button id="reload" title="重新加载页面">刷新</button>
         <button id="folders" title="打开数据目录">数据目录</button>
+        <button id="chat-toggle" title="显示/隐藏对话">对话</button>
+        <button id="settings-open" title="模型设置">设置</button>
       </div>
     </header>
-    <main class="stage">
-      <iframe id="page" title="课时表"></iframe>
-      <div class="error" id="error" hidden>
-        <h2>本地服务没能启动</h2>
-        <pre id="error-text"></pre>
-        <p>可以点下面的按钮查看日志，或把日志发给我排查。</p>
-        <button id="open-log">打开日志</button>
-      </div>
+    <main class="workspace">
+      <section class="stage">
+        <iframe id="page" title="课时表"></iframe>
+        <div class="error" id="error" hidden>
+          <h2>本地服务没能启动</h2>
+          <pre id="error-text"></pre>
+          <p>可以点下面的按钮查看日志，或把日志发给我排查。</p>
+          <button id="open-log">打开日志</button>
+        </div>
+      </section>
+      <aside class="chat" id="chat">
+        <div class="chat-head">
+          <span>对话</span>
+          <button id="chat-clear" class="link">清空</button>
+        </div>
+        <div class="chat-body" id="chat-body">
+          <div class="hint">
+            可以直接说：「11月26号下午2点到4点 数学 张三 初二」「11月3号到5号路费120」「这个月课时费多少」
+          </div>
+        </div>
+        <div class="chat-input">
+          <textarea id="chat-text" rows="2" placeholder="说一句话，例如：11月26号下午2点到4点 数学 张三 初二"></textarea>
+          <button id="chat-send">发送</button>
+        </div>
+      </aside>
     </main>
     <footer class="statusbar">
       <span id="meta">—</span>
     </footer>
+
+    <div class="modal" id="settings" hidden>
+      <div class="modal-box">
+        <h2>模型设置</h2>
+        <p class="muted">对话功能需要模型服务。默认接入 DeepSeek（OpenAI 兼容接口），Key 只保存在本机。</p>
+        <label>接口地址 <input id="set-base" placeholder="https://api.deepseek.com/v1" /></label>
+        <label>模型 <input id="set-model" placeholder="deepseek-chat" /></label>
+        <label>API Key <input id="set-key" type="password" placeholder="留空表示不修改" /></label>
+        <div class="modal-actions">
+          <button id="set-clear" class="link">清除已保存的 Key</button>
+          <span class="spacer"></span>
+          <button id="set-cancel">取消</button>
+          <button id="set-save" class="primary">保存</button>
+        </div>
+      </div>
+    </div>
+
     <script type="module" src="./main.ts"></script>
   </body>
 </html>

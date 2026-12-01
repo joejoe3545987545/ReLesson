@@ -1,0 +1,101 @@
+import { createRequire } from "node:module";
+import { mkdtempSync, rmSync, existsSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const require = createRequire(import.meta.url);
+const here = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(here, "..");
+const backendModule = require(path.join(repoRoot, "dist", "main", "backend.js"));
+const chatModule = require(path.join(repoRoot, "dist", "main", "chat.js"));
+
+const tmp = mkdtempSync(path.join(tmpdir(), "relesson-chat-"));
+const scriptPath = path.resolve(repoRoot, "..", "lesson.py");
+const handle = await backendModule.startBackend({
+  scriptPath,
+  dataDir: path.join(tmp, "data"),
+  exportDir: path.join(tmp, "exports"),
+  galleryFile: path.join(tmp, "page.html"),
+});
+
+let failures = 0;
+const check = (name, ok, extra = "") => {
+  if (ok) console.log("  ok   " + name);
+  else {
+    failures += 1;
+    console.log("  FAIL " + name + (extra ? " → " + extra : ""));
+  }
+};
+
+// 假的模型服务：第一轮要求调用 add_lesson_text，第二轮给出结论
+const calls = [];
+const realFetch = globalThis.fetch;
+globalThis.fetch = async (url, init) => {
+  const text = String(url);
+  if (text.includes("/chat/completions")) {
+    calls.push(JSON.parse(String(init.body)));
+    if (calls.length === 1) {
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: "",
+                tool_calls: [
+                  {
+                    id: "call_1",
+                    type: "function",
+                    function: {
+                      name: "add_lesson_text",
+                      arguments: JSON.stringify({ text: "11月26号下午2点到3点 数学 张三 初二" }),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    return new Response(
+      JSON.stringify({ choices: [{ message: { content: "记好了：11月26号 14:00-15:00 数学 张三。" } }] }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    );
+  }
+  return realFetch(url, init);
+};
+
+const fakeSettings = {
+  summary: () => ({ baseUrl: "http://fake.local/v1", model: "fake-model", hasKey: true }),
+  apiKey: () => "sk-fake",
+};
+
+try {
+  const result = await chatModule.runChat(
+    { backendBase: handle.baseUrl, token: handle.token, settings: fakeSettings },
+    [],
+    "帮我记一下 11月26号下午2点到3点 数学 张三 初二",
+  );
+  check("模型给了结论", typeof result.reply === "string" && result.reply.includes("记好了"), result.reply);
+  check("调用了工具轮次", calls.length >= 2, String(calls.length));
+  const toolMessage = calls[1].messages.find((m) => m.role === "tool");
+  check("工具结果回灌给模型", Boolean(toolMessage) && toolMessage.content.includes("records"), String(toolMessage?.content).slice(0, 80));
+
+  const lessonsFile = path.join(tmp, "data", "lessons.json");
+  check("课时已落盘", existsSync(lessonsFile));
+  const records = existsSync(lessonsFile) ? JSON.parse(readFileSync(lessonsFile, "utf8")).records : [];
+  check("记录条数 1", records.length === 1, String(records.length));
+  check("内容正确", records[0]?.subject === "数学" && records[0]?.date === "2026-11-26", JSON.stringify(records[0] || {}).slice(0, 120));
+} finally {
+  globalThis.fetch = realFetch;
+  await handle.close();
+  rmSync(tmp, { recursive: true, force: true });
+}
+
+if (failures > 0) {
+  console.error(`\n${failures} 项失败`);
+  process.exit(1);
+}
+console.log("\nchat smoke 全过");

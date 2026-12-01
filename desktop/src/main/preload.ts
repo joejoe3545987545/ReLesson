@@ -8,5 +8,17 @@ contextBridge.exposeInMainWorld("relesson", {
   onError: (callback: (payload: unknown) => void) => {
     ipcRenderer.on("backend:error", (_event, payload) => callback(payload));
   },
+  onDataChanged: (callback: () => void) => {
+    ipcRenderer.on("data:changed", () => callback());
+  },
+  onChatStatus: (callback: (payload: { id: string; text: string }) => void) => {
+    ipcRenderer.on("chat:status", (_event, payload) => callback(payload));
+  },
+  sendChat: (payload: { id: string; text: string; history: unknown[] }) =>
+    ipcRenderer.invoke("chat:send", payload),
+  getSettings: () => ipcRenderer.invoke("settings:get"),
+  saveSettings: (input: { baseUrl?: string; model?: string; apiKey?: string }) =>
+    ipcRenderer.invoke("settings:save", input),
+  clearKey: () => ipcRenderer.invoke("settings:clear-key"),
   reveal: (target: string) => ipcRenderer.invoke("dialog:reveal", target),
 });
