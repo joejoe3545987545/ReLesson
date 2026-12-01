@@ -23,6 +23,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import webbrowser
 from datetime import date, datetime, timedelta
@@ -33,9 +34,29 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
 BASE_DIR = Path(__file__).resolve().parent
-DATA_DIR = BASE_DIR / "data"
-EXPORT_DIR = BASE_DIR / "exports"
-GALLERY_FILE = BASE_DIR.parent / "课时表总览.html"
+FROZEN = bool(getattr(sys, "frozen", False))
+APP_NAME = "ReLesson"
+
+
+def app_home() -> Path | None:
+    """应用数据目录：RE_LESSON_HOME 覆盖 > 打包运行时的系统目录 > 开发态 None（用脚本同级目录）。"""
+    override = os.environ.get("RE_LESSON_HOME", "").strip()
+    if override:
+        return Path(override).expanduser()
+    if not FROZEN:
+        return None
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / APP_NAME
+    if os.name == "nt":
+        base = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
+        return Path(base) / APP_NAME
+    return Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share")) / APP_NAME
+
+
+HOME = app_home()
+DATA_DIR = (HOME / "data") if HOME else BASE_DIR / "data"
+EXPORT_DIR = (HOME / "exports") if HOME else BASE_DIR / "exports"
+GALLERY_FILE = (HOME / "课时表总览.html") if HOME else BASE_DIR.parent / "课时表总览.html"
 
 WEEKDAYS = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
 MERIDIEM_KEYS = ("凌晨", "早上", "上午", "中午", "下午", "傍晚", "晚上", "今晚")
@@ -167,6 +188,24 @@ def normalize_cn_numbers(text: str) -> str:
             return match.group(0)
 
     return _CN_NUM_UNIT.sub(replace, str(text or ""))
+
+
+def open_with_system(target) -> bool:
+    """用系统默认程序打开文件（Windows / macOS / Linux）。"""
+    path = str(target)
+    try:
+        if os.name == "nt" and hasattr(os, "startfile"):
+            os.startfile(path)  # type: ignore[attr-defined]
+            return True
+        if sys.platform == "darwin":
+            subprocess.Popen(["open", path])
+            return True
+        if os.name == "posix":
+            subprocess.Popen(["xdg-open", path])
+            return True
+    except OSError:
+        return False
+    return False
 
 
 def _init_console() -> None:
@@ -4279,14 +4318,57 @@ class _LessonHandler(BaseHTTPRequestHandler):
     data_dir: Path = DATA_DIR
     export_dir: Path = EXPORT_DIR
     gallery_file: Path = GALLERY_FILE
+    token: str | None = None
     server_version = "LessonTracker/2.0"
 
     # -- helpers ---------------------------------------------------------
+    def _client_token(self) -> str:
+        header = self.headers.get("X-ReLesson-Token") or ""
+        if header:
+            return header.strip()
+        query = parse_qs(urlparse(self.path).query)
+        from_query = str((query.get("token") or [""])[0]).strip()
+        if from_query:
+            return from_query
+        for part in str(self.headers.get("Cookie") or "").split(";"):
+            name, _, value = part.strip().partition("=")
+            if name == "relesson_token":
+                return value.strip()
+        return ""
+
+    def _ensure_token(self, path: str) -> bool:
+        token = getattr(self, "token", None)
+        if not token or not path.startswith("/api/"):
+            return True
+        if self._client_token() == token:
+            return True
+        self._send_json(403, {"ok": False, "error": "缺少或错误的访问令牌"})
+        return False
+
     def _cors_headers(self) -> None:
-        self.send_header("Access-Control-Allow-Origin", "*")
+        origin = str(self.headers.get("Origin") or "")
+        token = getattr(self, "token", None)
+        if origin.startswith("http://127.0.0.1:") or origin.startswith("http://localhost:"):
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
+        elif origin == "null" and not token:
+            self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-ReLesson-Token")
         self.send_header("Access-Control-Allow-Private-Network", "true")
+
+    def _send_page(self) -> None:
+        data = Path(self.gallery_file).read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store, must-revalidate")
+        token = getattr(self, "token", None)
+        if token:
+            self.send_header("Set-Cookie", f"relesson_token={token}; Path=/; HttpOnly; SameSite=Strict")
+        self._cors_headers()
+        self.end_headers()
+        self.wfile.write(data)
 
     def _send_json(self, status: int, payload: dict) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -4317,15 +4399,41 @@ class _LessonHandler(BaseHTTPRequestHandler):
         self._cors_headers()
         self.end_headers()
 
+    def _tool_post(self) -> None:
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        try:
+            payload = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            self._send_json(400, {"ok": False, "error": f"JSON 解析失败：{exc}"})
+            return
+        if not isinstance(payload, dict):
+            self._send_json(400, {"ok": False, "error": "请求体必须是 JSON 对象"})
+            return
+        name = str(payload.get("name") or "")
+        arguments = payload.get("arguments")
+        if not isinstance(arguments, dict):
+            arguments = {}
+        try:
+            result = run_tool(name, arguments, self.data_dir, self.export_dir, self.gallery_file)
+        except (LessonError, ValidationError) as exc:
+            self._send_json(400, {"ok": False, "error": str(exc)})
+            return
+        except OSError as exc:
+            self._send_json(500, {"ok": False, "error": f"执行失败：{exc}"})
+            return
+        self._send_json(200, result)
+
     def _launch(self, target: Path) -> None:
         try:
             if not target.is_file():
                 self._send_json(404, {"ok": False, "error": "文件不存在，请先刷新页面或重建导出"})
                 return
-            if not hasattr(os, "startfile"):
-                self._send_json(500, {"ok": False, "error": "当前系统不支持直接打开文件"})
+            if not open_with_system(target):
+                self._send_json(500, {"ok": False, "error": "当前系统打不开这个文件"})
                 return
-            os.startfile(str(target))  # type: ignore[attr-defined]
         except OSError as exc:
             self._send_json(500, {"ok": False, "error": f"系统打不开这个文件：{exc.strerror or exc}"})
             return
@@ -4780,9 +4888,15 @@ class _LessonHandler(BaseHTTPRequestHandler):
     # -- routes ----------------------------------------------------------
     def do_GET(self):  # noqa: N802
         path = unquote(urlparse(self.path).path)
+        if not self._ensure_token(path):
+            return
         try:
             if path in ("/", "/index.html", "/课时表总览.html"):
-                self._send_file(Path(self.gallery_file), "text/html; charset=utf-8")
+                token = getattr(self, "token", None)
+                if token and self._client_token() != token:
+                    self._send_json(401, {"ok": False, "error": "请从桌面应用打开（缺少访问令牌）"})
+                    return
+                self._send_page()
             elif path == "/api/ping":
                 self._send_json(200, {"ok": True})
             elif path == "/api/export-range":
@@ -4818,6 +4932,11 @@ class _LessonHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):  # noqa: N802
         path = unquote(urlparse(self.path).path)
+        if not self._ensure_token(path):
+            return
+        if path == "/api/tool":
+            self._tool_post()
+            return
         if path == "/api/expenses":
             self._expenses_post()
             return
@@ -4864,7 +4983,7 @@ class _LessonHandler(BaseHTTPRequestHandler):
         )
 
 
-def _make_server(data_dir, export_dir, gallery_file, port: int):
+def _make_server(data_dir, export_dir, gallery_file, port: int, token: str | None = None):
     handler = type(
         "LessonHandler",
         (_LessonHandler,),
@@ -4872,12 +4991,15 @@ def _make_server(data_dir, export_dir, gallery_file, port: int):
             "data_dir": Path(data_dir),
             "export_dir": Path(export_dir),
             "gallery_file": Path(gallery_file),
+            "token": token or None,
         },
     )
     last_error = None
-    for candidate in range(port, port + 11):
+    candidates = [0] if port == 0 else range(port, port + 11)
+    for candidate in candidates:
         try:
-            return ThreadingHTTPServer(("127.0.0.1", candidate), handler), candidate
+            httpd = ThreadingHTTPServer(("127.0.0.1", candidate), handler)
+            return httpd, httpd.server_address[1]
         except OSError as exc:  # 端口被占用，顺延
             last_error = exc
     raise LessonError(f"端口 {port}-{port + 10} 都被占用，无法启动：{last_error}")
@@ -4886,6 +5008,119 @@ def _make_server(data_dir, export_dir, gallery_file, port: int):
 # --------------------------------------------------------------------------
 # CLI
 # --------------------------------------------------------------------------
+TOOL_NAMES = (
+    "add_lesson_text",
+    "add_expense_text",
+    "list_lessons",
+    "summarize",
+    "delete_lessons",
+    "get_pricing",
+    "set_pricing",
+    "expense_summary",
+)
+
+
+def run_tool(name: str, arguments: dict, data_dir, export_dir, gallery_file=None) -> dict:
+    """桌面端对话用的工具入口：参数与返回值都是 JSON。"""
+    args = dict(arguments or {})
+    data_dir = Path(data_dir)
+    export_dir = Path(export_dir)
+    gallery_file = Path(gallery_file) if gallery_file else GALLERY_FILE
+    pricing = load_pricing(data_dir)
+
+    if name == "add_lesson_text":
+        db = load_db(data_dir)
+        records, warnings = add_lessons_from_text(
+            db, str(args.get("text") or ""), force=bool(args.get("force"))
+        )
+        save_db(db, data_dir)
+        days = sorted({date.fromisoformat(str(rec["date"])) for rec in records})
+        refresh_exports(db, days, export_dir, gallery_file, pricing)
+        return {
+            "ok": True,
+            "records": records,
+            "prices": {str(rec.get("id")): compute_price(rec, pricing) for rec in records},
+            "warnings": warnings,
+        }
+
+    if name == "add_expense_text":
+        data = load_expenses(data_dir)
+        created, warnings = add_expenses_from_text(
+            data, str(args.get("text") or ""), today=None
+        )
+        save_expenses(data, data_dir)
+        db = load_db(data_dir)
+        refresh_exports(
+            db, [], export_dir, gallery_file, pricing,
+            expenses_db=data, skip_master=True,
+        )
+        return {
+            "ok": True,
+            "created": created,
+            "summary": summarize_expenses(data.get("expenses", [])),
+            "warnings": warnings,
+        }
+
+    if name in ("list_lessons", "summarize"):
+        db = load_db(data_dir)
+        start = parse_date(str(args["from"])) if args.get("from") else None
+        end = parse_date(str(args["to"])) if args.get("to") else None
+        records = [
+            rec for rec in db.get("records", [])
+            if (start is None or str(rec.get("date", "")) >= start.isoformat())
+            and (end is None or str(rec.get("date", "")) <= end.isoformat())
+        ]
+        records.sort(key=record_key)
+        stats = summarize(records, pricing)
+        if name == "summarize":
+            return {"ok": True, "summary": stats, "from": start and start.isoformat(),
+                    "to": end and end.isoformat()}
+        return {
+            "ok": True,
+            "records": records,
+            "summary": stats,
+            "prices": {str(rec.get("id")): compute_price(rec, pricing) for rec in records},
+        }
+
+    if name == "delete_lessons":
+        db = load_db(data_dir)
+        filters = parse_lesson_delete(str(args.get("text") or ""))
+        matched = match_lessons(db, filters)
+        if not bool(args.get("confirm")):
+            return {"ok": True, "preview": True, "count": len(matched), "matches": matched}
+        removed = delete_lessons(db, matched)
+        save_db(db, data_dir)
+        days = sorted({date.fromisoformat(str(rec["date"])) for rec in removed})
+        refresh_exports(db, days, export_dir, gallery_file, pricing)
+        return {"ok": True, "deleted": removed, "count": len(removed)}
+
+    if name == "get_pricing":
+        return {"ok": True, "pricing": pricing, "summary": pricing_summary(pricing)}
+
+    if name == "set_pricing":
+        tiers = args.get("tiers")
+        if not isinstance(tiers, dict) or not tiers:
+            raise ValidationError("set_pricing 需要 tiers（小学/初中/高中 三段规则）")
+        merged = dict(pricing.get("tiers") or {})
+        for key, value in tiers.items():
+            if not isinstance(value, dict) or key not in merged:
+                raise ValidationError(f"未知学段：{key}")
+            merged[key] = {**merged[key], **value}
+        new_pricing = normalize_pricing({"tiers": merged})
+        save_pricing(new_pricing, data_dir)
+        return {"ok": True, "pricing": new_pricing, "summary": pricing_summary(new_pricing)}
+
+    if name == "expense_summary":
+        data = load_expenses(data_dir)
+        return {
+            "ok": True,
+            "summary": summarize_expenses(data.get("expenses", [])),
+            "expenses": data.get("expenses", []),
+        }
+
+    raise ValidationError(f"未知工具：{name}")
+
+
 def resolve_dirs(args) -> tuple[Path, Path]:
     data_dir = Path(args.data_dir) if getattr(args, "data_dir", None) else DATA_DIR
     export_dir = Path(args.export_dir) if getattr(args, "export_dir", None) else EXPORT_DIR
@@ -4922,6 +5157,7 @@ def build_parser() -> argparse.ArgumentParser:
     def common(sp: argparse.ArgumentParser) -> None:
         sp.add_argument("--data-dir", default=None, help="数据目录（默认 lesson-tracker/data）")
         sp.add_argument("--export-dir", default=None, help="导出目录（默认 lesson-tracker/exports）")
+        sp.add_argument("--gallery-file", default=None, help="总览页输出路径（默认工作区根目录）")
 
     add = sub.add_parser("add", help="新增一条课时记录")
     common(add)
@@ -5012,8 +5248,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     serve = sub.add_parser("serve", help="启动本地服务（可编辑课时费规则）")
     common(serve)
-    serve.add_argument("--port", type=int, default=8765, help="端口，默认 8765")
+    serve.add_argument("--port", type=int, default=8765, help="端口，默认 8765；0 表示由系统分配")
     serve.add_argument("--open", action="store_true", help="启动后用默认浏览器打开")
+    serve.add_argument("--token", default=None, help="访问令牌（桌面应用传入；设置后 /api/* 需要校验）")
+    serve.add_argument("--print-ready", action="store_true", help="首行输出一行 JSON（端口/令牌），供桌面壳解析")
 
     check = sub.add_parser("check", help="检查数据与规则完整性")
     common(check)
@@ -5286,12 +5524,8 @@ def cmd_gallery(args) -> int:
     exports = refresh_exports(db, all_days(db), export_dir, pricing=pricing)
     gallery = Path(exports["gallery"]) if exports.get("gallery") else None
     opened = False
-    if getattr(args, "open", False) and gallery and hasattr(os, "startfile"):
-        try:
-            os.startfile(str(gallery))  # type: ignore[attr-defined]
-            opened = True
-        except OSError:
-            opened = False
+    if getattr(args, "open", False) and gallery:
+        opened = open_with_system(gallery)
     emit(
         {
             "ok": True,
@@ -5522,11 +5756,8 @@ def cmd_expense(args) -> int:
             export_expenses_xlsx(data.get("expenses", []), target, month)
         except OSError as exc:
             raise LessonError(f"导出失败（文件可能正被 Excel/WPS 打开）：{exc.strerror or exc}") from exc
-        if getattr(args, "open", False) and hasattr(os, "startfile"):
-            try:
-                os.startfile(str(target))  # type: ignore[attr-defined]
-            except OSError:
-                pass
+        if getattr(args, "open", False):
+            open_with_system(target)
         emit({"ok": True, "file": str(target), "month": month})
         return 0
 
@@ -5571,8 +5802,11 @@ def cmd_serve(args) -> int:
     db = load_db(data_dir)
     pricing = load_pricing(data_dir)
     refresh_exports(db, all_days(db), export_dir, pricing=pricing)
-    server, port = _make_server(data_dir, export_dir, GALLERY_FILE, int(args.port))
+    token = getattr(args, "token", None) or None
+    server, port = _make_server(data_dir, export_dir, GALLERY_FILE, int(args.port), token=token)
     url = f"http://127.0.0.1:{port}/"
+    if getattr(args, "print_ready", False):
+        print(json.dumps({"ready": True, "port": port, "token": token or ""}, ensure_ascii=False), flush=True)
     print(f"课时表总览已启动：{url}")
     print("在这个页面里可以编辑课时费规则；关闭本窗口即停止服务。", flush=True)
     if getattr(args, "open", False):
@@ -5613,10 +5847,19 @@ def cmd_selftest(_args) -> int:
     return 0 if run_selftest() else 1
 
 
+def _apply_gallery_override(args) -> None:
+    """把 --gallery-file 应用到全局 GALLERY_FILE（各命令默认路径都读它）。"""
+    custom = getattr(args, "gallery_file", None)
+    if custom:
+        global GALLERY_FILE
+        GALLERY_FILE = Path(custom).expanduser()
+
+
 def main(argv=None) -> int:
     _init_console()
     parser = build_parser()
     args = parser.parse_args(argv)
+    _apply_gallery_override(args)
     try:
         if args.command != "pricing":
             _apply_json_file(args)

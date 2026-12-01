@@ -730,6 +730,85 @@ def run() -> bool:
         )
         mini_headers = [c.value for c in mini_wb.active[1]]
         check("列勾选：报销列可整列关掉", "路费" not in mini_headers and "住宿费" not in mini_headers and "编号" not in mini_headers, str(mini_headers))
+        print("[22] 桌面端接口（令牌 / 工具 / 路径）")
+        import threading
+        import urllib.error
+        import urllib.request
+
+        tool_dir = tmp / "tool"
+        (tool_dir / "data").mkdir(parents=True, exist_ok=True)
+        (tool_dir / "exports").mkdir(parents=True, exist_ok=True)
+        server, port = lesson._make_server(
+            tool_dir / "data", tool_dir / "exports", tool_dir / "page.html", 0, token="t0k"
+        )
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        base = f"http://127.0.0.1:{port}"
+        lesson.write_gallery(
+            lesson.load_db(tool_dir / "data"),
+            tool_dir / "exports",
+            gallery_file=tool_dir / "page.html",
+        )
+
+        def http_get(path, headers=None):
+            req = urllib.request.Request(base + path, headers=headers or {})
+            try:
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    return resp.status, resp.read()
+            except urllib.error.HTTPError as exc:
+                return exc.code, exc.read()
+
+        def http_post(path, payload, headers=None):
+            data = json.dumps(payload).encode()
+            req = urllib.request.Request(
+                base + path, data=data, method="POST",
+                headers={"Content-Type": "application/json", **(headers or {})},
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    return resp.status, resp.read()
+            except urllib.error.HTTPError as exc:
+                return exc.code, exc.read()
+
+        try:
+            check("serve 端口 0 返回实际端口", port > 0, str(port))
+            check("无令牌访问 API 被拒", http_get("/api/ping")[0] == 403)
+            check("带令牌访问 API 放行", http_get("/api/ping", {"X-ReLesson-Token": "t0k"})[0] == 200)
+            check("页面无令牌 401", http_get("/")[0] == 401)
+            check("页面带令牌可打开", http_get("/?token=t0k")[0] == 200)
+
+            status, body = http_post("/api/tool", {"name": "add_lesson_text", "arguments": {"text": "11月26号下午2点到4点 数学 张三 初二"}}, {"X-ReLesson-Token": "t0k"})
+            added = json.loads(body)
+            check("工具：一句话加课时", status == 200 and added["ok"] and len(added["records"]) == 1, body[:120])
+            status, body = http_post("/api/tool", {"name": "list_lessons", "arguments": {}}, {"X-ReLesson-Token": "t0k"})
+            listed = json.loads(body)
+            check("工具：列课时", status == 200 and len(listed["records"]) == 1)
+            status, body = http_post("/api/tool", {"name": "summarize", "arguments": {}}, {"X-ReLesson-Token": "t0k"})
+            check("工具：汇总", status == 200 and json.loads(body)["summary"]["sessions"] == 1)
+            status, body = http_post("/api/tool", {"name": "add_expense_text", "arguments": {"text": "11月26号路费100"}}, {"X-ReLesson-Token": "t0k"})
+            check("工具：一句话加路费", status == 200 and json.loads(body)["ok"], body[:120])
+            status, body = http_post("/api/tool", {"name": "delete_lessons", "arguments": {"text": "11月26号的删除"}}, {"X-ReLesson-Token": "t0k"})
+            preview = json.loads(body)
+            check("工具：删除先预览", preview.get("preview") is True and preview.get("count") == 1, body[:120])
+            status, body = http_post("/api/tool", {"name": "delete_lessons", "arguments": {"text": "11月26号的删除", "confirm": True}}, {"X-ReLesson-Token": "t0k"})
+            check("工具：确认删除", status == 200 and json.loads(body)["count"] == 1)
+            status, body = http_post("/api/tool", {"name": "nope", "arguments": {}}, {"X-ReLesson-Token": "t0k"})
+            check("工具：未知工具报错", status == 400)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+        old_home = os.environ.get("RE_LESSON_HOME")
+        os.environ["RE_LESSON_HOME"] = str(tmp / "home")
+        try:
+            check("RE_LESSON_HOME 覆盖数据目录", str(lesson.app_home()).endswith("home"))
+        finally:
+            if old_home is None:
+                os.environ.pop("RE_LESSON_HOME", None)
+            else:
+                os.environ["RE_LESSON_HOME"] = old_home
+        check("未打包时默认用脚本目录", lesson.app_home() is None)
+
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

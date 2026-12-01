@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 
 const here = dirname(fileURLToPath(import.meta.url));
-const gallery = join(here, '..', '..', '课时表总览.html');
+const gallery = process.env.RE_LESSON_GALLERY || join(here, '..', '..', '课时表总览.html');
 
 class El {
   constructor(tag, attrs = {}, text = '') {
