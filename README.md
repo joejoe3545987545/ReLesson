@@ -205,3 +205,18 @@ node tests\lesson_say_dom_test.mjs
 - 更完整的界面（记录编辑、批量改价）。
 
 数据结构带 `schema` 版本号，升级时会做兼容处理。
+
+## 桌面版（Windows / macOS）
+
+desktop/ 是 Electron 外壳：把现有页面装进桌面窗口，并带一个对话面板（默认接 DeepSeek，OpenAI 兼容接口）。
+
+- 数据目录：Windows %APPDATA%\\ReLesson，macOS ~/Library/Application Support/ReLesson（RE_LESSON_HOME 可覆盖）
+- 开发运行：cd desktop && npm install && npm start（用仓库里的 lesson.py 起后端，需要本机 Python 3.10+ 与 openpyxl）
+- 打包：python scripts/build-sidecar.py 生成 sidecar，再 
+pm run package:win / 
+pm run package:mac
+- 测试：
+pm run smoke（sidecar 冒烟 + 对话工具循环冒烟）
+- CI：.github/workflows/build.yml 在 Windows / macOS 上各跑测试与打包
+- 对话：应用内「设置」填 API Key（系统安全存储加密）；不填时页面功能照常，只是对话不可用
+- 排错：双击后没有窗口时，确认程序放在**普通目录**（如 D:\\ReLesson），不要放在 DSH 工作区或受限目录——工作区 ACL 会让 Chromium 子进程起不来，表现为秒退且无日志；正常位置的日志在 %APPDATA%\\ReLesson\\logs\\main.log
