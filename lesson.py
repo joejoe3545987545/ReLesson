@@ -103,8 +103,10 @@ try:  # openpyxl 只在导出时需要
     from openpyxl.worksheet.properties import PageSetupProperties
 
     OPENPYXL_OK = True
-except ImportError:  # pragma: no cover - 正常环境有 openpyxl
+    OPENPYXL_ERROR = ""
+except ImportError as exc:  # pragma: no cover - 正常环境有 openpyxl
     OPENPYXL_OK = False
+    OPENPYXL_ERROR = f"{type(exc).__name__}: {exc}"
 
 FONT_NAME = "Microsoft YaHei"
 
@@ -2194,7 +2196,11 @@ def render_range_md(records: list[dict], start_day: date, end_day: date, pricing
 # --------------------------------------------------------------------------
 def _require_openpyxl() -> None:
     if not OPENPYXL_OK:
-        raise LessonError("导出 Excel 需要 openpyxl，请使用工作区自带 Python 运行（见 README）")
+        raise LessonError(
+            "导出 Excel 需要 openpyxl"
+            f"（当前 Python：{sys.executable}，{sys.version.split()[0]}；导入错误：{OPENPYXL_ERROR or '未知'}）"
+            "，请使用装了 openpyxl 的 Python 运行（见 README）"
+        )
 
 
 def _thin():
