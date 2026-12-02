@@ -273,7 +273,7 @@ desktop/ 是 Electron 外壳：把现有页面装进桌面窗口，并带一个�
 `.github/workflows/build.yml` 在推 tag `v*` 时跑测试、打三个平台的包，并创建 GitHub Release：
 
 - Windows x64（NSIS 安装包，`windows-latest`）
-- macOS arm64（`macos-14`）
+- macOS arm64（`macos-15`）
 - macOS x64（`macos-15-intel`）
 
 也可以手动 `workflow_dispatch`；产物在 Actions 任务页的 Artifacts 里（`ReLesson-mac-arm64` / `ReLesson-mac-x64` / `ReLesson-win-x64`）。macOS 包未公证，首次打开需要放行；以后有 Apple 开发者账号时，把 `electron-builder.yml` 的 `identity`/`hardenedRuntime` 换成 Developer ID 并配置公证环境变量即可。

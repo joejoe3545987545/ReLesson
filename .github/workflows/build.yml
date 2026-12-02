@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-14]
+        os: [windows-latest, macos-15]
     steps:
       - uses: actions/checkout@v4
 
@@ -56,7 +56,7 @@ jobs:
           - os: windows-latest
             platform: win
             arch: x64
-          - os: macos-14
+          - os: macos-15
             platform: mac
             arch: arm64
           - os: macos-15-intel
