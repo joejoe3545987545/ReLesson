@@ -54,6 +54,12 @@ function loadHome(data) {
     'toast': { textContent: '', style: {} },
     'teacher-name': { value: '' },
     'add-teacher': { addEventListener() {} },
+    'dialog': { hidden: true },
+    'dialog-title': { textContent: '' },
+    'dialog-message': { textContent: '', style: {} },
+    'dialog-input': { value: '', style: {} },
+    'dialog-ok': { textContent: '', className: '' },
+    'dialog-cancel': { textContent: '' },
   };
   const sandbox = {
     document: { getElementById: (id) => elements[id] || null },
@@ -142,6 +148,7 @@ try {
   // 4. 新增 / 改名 / 删除
   {
     const { sandbox, elements, calls } = loadHome(fixture);
+    check('对话框初始收起', elements['dialog'].hidden === true);
     elements['teacher-name'].value = '李四';
     const pending = sandbox.addTeacher();
     check('新增会发请求', calls.fetches.length === 1);
@@ -151,20 +158,39 @@ try {
     await pending;
     await tick();
 
-    calls.promptAnswer = '王五';
-    await sandbox.renameTeacher('t1', '张三');
+    // 改名用页面内对话框：Electron 里 window.prompt 会被忽略
+    const renaming = sandbox.renameTeacher('t1', '张三');
+    check('改名弹出页面内对话框', elements['dialog'].hidden === false);
+    check('改名对话框标题', elements['dialog-title'].textContent === '给老师改名',
+      elements['dialog-title'].textContent);
+    check('改名对话框预填原名', elements['dialog-input'].value === '张三', elements['dialog-input'].value);
+    check('没有用 window.prompt', calls.prompts.length === 0);
+    elements['dialog-input'].value = '王五';
+    sandbox.dialogConfirm();
+    await renaming;
     const rename = calls.fetches[calls.fetches.length - 1];
     check('改名请求体', rename.body.action === 'rename' && rename.body.id === 't1' && rename.body.name === '王五',
       JSON.stringify(rename.body));
+    check('改完对话框收起', elements['dialog'].hidden === true);
 
-    calls.confirmAnswer = false;
-    const before = calls.fetches.length;
-    await sandbox.deleteTeacher('t1', '张三', 3);
-    check('删除要确认', calls.confirms.length === 1 && calls.confirms[0].indexOf('张三') >= 0, String(calls.confirms));
-    check('取消确认就不请求', calls.fetches.length === before);
+    const beforeCancel = calls.fetches.length;
+    const renaming2 = sandbox.renameTeacher('t1', '王五');
+    sandbox.dialogCancel();
+    await renaming2;
+    check('取消改名不请求', calls.fetches.length === beforeCancel);
 
-    calls.confirmAnswer = true;
-    await sandbox.deleteTeacher('t1', '张三', 3);
+    const deleting = sandbox.deleteTeacher('t1', '张三', 3);
+    check('删除弹出页面内对话框', elements['dialog'].hidden === false);
+    check('删除对话框有说明', elements['dialog-message'].textContent.indexOf('张三') >= 0
+      && elements['dialog-message'].textContent.indexOf('trash') >= 0,
+      elements['dialog-message'].textContent);
+    sandbox.dialogCancel();
+    await deleting;
+    check('取消删除不请求', calls.fetches.length === beforeCancel);
+
+    const deleting2 = sandbox.deleteTeacher('t1', '张三', 3);
+    sandbox.dialogConfirm();
+    await deleting2;
     const deletion = calls.fetches[calls.fetches.length - 1];
     check('删除请求体', deletion.body.action === 'delete' && deletion.body.id === 't1' && deletion.body.confirm === true,
       JSON.stringify(deletion.body));

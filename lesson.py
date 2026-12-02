@@ -4422,6 +4422,13 @@ HOME_TEMPLATE = r"""<!doctype html>
   .empty-home h2 { margin:0 0 4px; color:var(--ink); font-size:17px; }
   footer { color:var(--muted); font-size:12px; padding:0 26px 30px; max-width:1180px; }
   .toast { position:fixed; right:20px; bottom:20px; background:#1f2937; color:#fff; padding:10px 14px; border-radius:8px; font-size:13px; z-index:99; box-shadow:0 4px 12px rgba(0,0,0,.2); max-width:70vw; }
+  .modal { position:fixed; inset:0; background:rgba(15,23,42,.35); display:flex; align-items:center; justify-content:center; z-index:120; padding:20px; }
+  .modal[hidden] { display:none; }
+  .modal-box { background:#fff; border-radius:12px; padding:18px 20px; width:380px; max-width:100%; box-shadow:0 18px 40px rgba(0,0,0,.22); }
+  .modal-box h3 { margin:0 0 10px; font-size:16px; }
+  .modal-box p { margin:0 0 12px; color:var(--muted); font-size:13px; line-height:1.7; white-space:pre-line; }
+  .modal-box input { width:100%; padding:8px 10px; border:1px solid var(--line); border-radius:6px; font:inherit; margin-bottom:14px; }
+  .modal-actions { display:flex; justify-content:flex-end; gap:8px; }
   @media (max-width: 640px) { header { padding:16px; } main { padding:16px; } }
 </style>
 </head>
@@ -4441,6 +4448,17 @@ HOME_TEMPLATE = r"""<!doctype html>
 <footer>
   每位老师的课时、报销、课时费规则和导出 Excel 都单独保存。删除老师会把数据移到数据目录下的 trash/（可以手动找回）。
 </footer>
+<div class="modal" id="dialog" hidden>
+  <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="dialog-title">
+    <h3 id="dialog-title">改名</h3>
+    <p id="dialog-message" style="display:none"></p>
+    <input id="dialog-input" maxlength="24" autocomplete="off" style="display:none">
+    <div class="modal-actions">
+      <button class="btn" id="dialog-cancel">取消</button>
+      <button class="btn primary" id="dialog-ok">确定</button>
+    </div>
+  </div>
+</div>
 <div class="toast" id="toast" style="display:none"></div>
 <script type="application/json" id="home-data">__DATA_JSON__</script>
 <script>
@@ -4562,23 +4580,80 @@ function addTeacher() {
     showToast('已添加「' + ((data.teacher && data.teacher.name) || name) + '」');
   });
 }
+// Electron 里 window.prompt / window.confirm 不可靠（prompt 会被直接忽略），
+// 所以改名和删除确认都用页面内的小对话框。
+let dialogMode = 'message';
+let dialogResolve = null;
+function openDialog(options) {
+  const opts = options || {};
+  dialogMode = opts.input ? 'input' : 'message';
+  const box = document.getElementById('dialog');
+  const title = document.getElementById('dialog-title');
+  const message = document.getElementById('dialog-message');
+  const input = document.getElementById('dialog-input');
+  const ok = document.getElementById('dialog-ok');
+  if (title) title.textContent = opts.title || '确认';
+  if (message) {
+    message.textContent = opts.message || '';
+    message.style.display = opts.message ? 'block' : 'none';
+  }
+  if (input) {
+    input.value = opts.value == null ? '' : String(opts.value);
+    input.style.display = dialogMode === 'input' ? 'block' : 'none';
+  }
+  if (ok) {
+    ok.textContent = opts.confirmText || '确定';
+    ok.className = 'btn ' + (opts.danger ? 'danger' : 'primary');
+  }
+  if (box) box.hidden = false;
+  if (input && dialogMode === 'input') {
+    try { input.focus(); input.select(); } catch (error) { /* 忽略 */ }
+  }
+  return new Promise(function (resolve) { dialogResolve = resolve; });
+}
+function closeDialog(value) {
+  const box = document.getElementById('dialog');
+  if (box) box.hidden = true;
+  const resolve = dialogResolve;
+  dialogResolve = null;
+  if (resolve) resolve(value);
+}
+function dialogConfirm() {
+  const input = document.getElementById('dialog-input');
+  closeDialog(dialogMode === 'input' ? String((input && input.value) || '') : true);
+}
+function dialogCancel() {
+  closeDialog(dialogMode === 'input' ? null : false);
+}
 function renameTeacher(id, oldName) {
-  const next = window.prompt('新的名字', oldName || '');
-  if (next == null) return;
-  const name = String(next).trim();
-  if (!name || name === oldName) return;
-  return postTeachers('rename', { id: id, name: name }, function (data) {
-    renderHome(data.teachers || []);
-    showToast('已改名');
+  return openDialog({
+    title: '给老师改名',
+    input: true,
+    value: oldName || '',
+    confirmText: '保存'
+  }).then(function (next) {
+    if (next == null) return null;
+    const name = String(next).trim();
+    if (!name || name === oldName) return null;
+    return postTeachers('rename', { id: id, name: name }, function (data) {
+      renderHome(data.teachers || []);
+      showToast('已改名');
+    });
   });
 }
 function deleteTeacher(id, name, sessions) {
   const extra = Number(sessions || 0) ? ('这位老师有 ' + Number(sessions) + ' 节课，') : '';
-  const tip = '删除「' + name + '」？\n\n' + extra + '数据会移到数据目录的 trash/ 里（可以手动找回），名单里不再显示。';
-  if (!window.confirm(tip)) return;
-  return postTeachers('delete', { id: id, confirm: true }, function (data) {
-    renderHome(data.teachers || []);
-    showToast('已删除「' + name + '」');
+  return openDialog({
+    title: '删除「' + name + '」',
+    message: '「' + name + '」' + extra + '数据会移到数据目录的 trash/ 里（可以手动找回），名单里不再显示。',
+    danger: true,
+    confirmText: '删除'
+  }).then(function (ok) {
+    if (!ok) return null;
+    return postTeachers('delete', { id: id, confirm: true }, function (data) {
+      renderHome(data.teachers || []);
+      showToast('已删除「' + name + '」');
+    });
   });
 }
 function handleCardAction(event) {
@@ -4602,6 +4677,20 @@ renderHome(DATA.teachers || []);
   const name = document.getElementById('teacher-name');
   if (name && name.addEventListener) name.addEventListener('keydown', function (event) {
     if (event.key === 'Enter') addTeacher();
+  });
+  const dialogOk = document.getElementById('dialog-ok');
+  if (dialogOk && dialogOk.addEventListener) dialogOk.addEventListener('click', function () { dialogConfirm(); });
+  const dialogCancelBtn = document.getElementById('dialog-cancel');
+  if (dialogCancelBtn && dialogCancelBtn.addEventListener) {
+    dialogCancelBtn.addEventListener('click', function () { dialogCancel(); });
+  }
+  const dialogInput = document.getElementById('dialog-input');
+  if (dialogInput && dialogInput.addEventListener) dialogInput.addEventListener('keydown', function (event) {
+    if (event.key === 'Enter') dialogConfirm();
+  });
+  const dialogBox = document.getElementById('dialog');
+  if (dialogBox && dialogBox.addEventListener) dialogBox.addEventListener('click', function (event) {
+    if (event.target === dialogBox) dialogCancel();
   });
 })();
 </script>
