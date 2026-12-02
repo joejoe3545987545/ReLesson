@@ -6,19 +6,36 @@ import { BackendHandle, defaultDirs, pageUrl, startBackend } from "./backend";
 import { ChatMessage, runChat } from "./chat";
 import { SettingsStore } from "./settings";
 
+// 本地家用工具：绕开 Chromium 沙箱与 GPU，避免个别机器上"点了没窗口"
+app.commandLine.appendSwitch("no-sandbox");
+app.commandLine.appendSwitch("disable-gpu");
+app.disableHardwareAcceleration();
+app.setName("ReLesson");
+
 // ── 尽早写诊断日志：双击没窗口时，用户可以把 main.log 发过来 ──
-function bootLogFile(): string {
-  const base = process.env.APPDATA || path.join(os.tmpdir());
-  const dir = path.join(base, "ReLesson", "logs");
-  try {
-    mkdirSync(dir, { recursive: true });
-  } catch {
-    /* 目录建不了就退到临时目录 */
+// 必须用 Electron 的 userData（macOS 上是 ~/Library/Application Support/ReLesson）：
+// macOS 没有 APPDATA 变量，退回 os.tmpdir() 的话日志会藏在临时目录里找不到。
+function fallbackUserData(): string {
+  if (process.platform === "darwin") {
+    return path.join(os.homedir(), "Library", "Application Support", "ReLesson");
   }
-  return path.join(dir, "main.log");
+  return path.join(process.env.APPDATA || os.tmpdir(), "ReLesson");
 }
 
-const bootFile = bootLogFile();
+let userData = "";
+let userDataFromElectron = true;
+try {
+  userData = app.getPath("userData");
+} catch (error) {
+  userDataFromElectron = false;
+  userData = fallbackUserData();
+}
+try {
+  mkdirSync(path.join(userData, "logs"), { recursive: true });
+} catch {
+  /* 忽略 */
+}
+const bootFile = path.join(userData, "logs", "main.log");
 
 function bootLog(line: string): void {
   const text = `[${new Date().toISOString()}] ${line}\n`;
@@ -41,30 +58,16 @@ process.on("unhandledRejection", (reason) => {
   bootLog(`unhandledRejection: ${String(reason)}`);
 });
 
-bootLog(`=== 启动 ReLesson ${app.getVersion()}（packaged=${app.isPackaged}, electron=${process.versions.electron}）===`);
-
-// 本地家用工具：绕开 Chromium 沙箱与 GPU，避免个别机器上"点了没窗口"
-app.commandLine.appendSwitch("no-sandbox");
-app.commandLine.appendSwitch("disable-gpu");
-app.disableHardwareAcceleration();
-app.setName("ReLesson");
-
-let userData = "";
-try {
-  userData = app.getPath("userData");
-} catch (error) {
-  userData = path.join(process.env.APPDATA || os.tmpdir(), "ReLesson");
-  bootLog(`getPath(userData) 失败：${String(error)}，退到 ${userData}`);
+bootLog(
+  `=== 启动 ReLesson ${app.getVersion()}（packaged=${app.isPackaged}, electron=${process.versions.electron}, platform=${process.platform}）===`,
+);
+if (!userDataFromElectron) {
+  bootLog(`getPath(userData) 失败，退到 ${userData}`);
 }
 bootLog(`userData=${userData}`);
 bootLog(`resourcesPath=${process.resourcesPath}`);
 
 const dirs = defaultDirs(userData);
-try {
-  mkdirSync(path.join(userData, "logs"), { recursive: true });
-} catch {
-  /* 忽略 */
-}
 
 let mainWindow: BrowserWindow | null = null;
 let backend: BackendHandle | null = null;
@@ -106,8 +109,12 @@ async function bootBackend(): Promise<BackendHandle> {
 }
 
 function buildMenu(): void {
-  const template: Electron.MenuItemConstructorOptions[] = [
-    {
+  const template: Electron.MenuItemConstructorOptions[] = [];
+  if (process.platform === "darwin") {
+    // macOS 惯例：应用菜单（关于/隐藏/退出）、编辑菜单（复制粘贴）、窗口菜单
+    template.push({ role: "appMenu" });
+  }
+  template.push({
       label: "文件",
       submenu: [
         { label: "打开数据目录", click: () => shell.openPath(userData) },
@@ -126,15 +133,17 @@ function buildMenu(): void {
         { role: "zoomIn", label: "放大" },
         { role: "zoomOut", label: "缩小" },
       ],
-    },
-    {
-      label: "帮助",
-      submenu: [
-        { label: `版本 ${app.getVersion()}`, enabled: false },
-        { label: "打开日志", click: () => shell.openPath(bootFile) },
-      ],
-    },
-  ];
+    });
+  if (process.platform === "darwin") {
+    template.push({ role: "editMenu" }, { role: "windowMenu" });
+  }
+  template.push({
+    label: "帮助",
+    submenu: [
+      { label: `版本 ${app.getVersion()}`, enabled: false },
+      { label: "打开日志", click: () => shell.openPath(bootFile) },
+    ],
+  });
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
 

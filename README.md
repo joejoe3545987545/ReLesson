@@ -28,9 +28,11 @@ lesson-tracker/
   exports/报销总表.xlsx           # 报销：路费 / 住宿 / 月度汇总 三个页签
   exports/报销-YYYY-MM.xlsx       # 单月报销（导出时生成）
   examples/              # 格式示例，可删
+  docs/macOS-安装说明.md  # 给 Mac 用户的安装与排错说明
 
 课时表总览.html          # 总览页面（工作区根目录，双击只读查看）
-启动课时表.cmd           # 双击启动可编辑规则的本地服务（启动后先到老师主页）
+启动课时表.cmd           # Windows：双击启动可编辑规则的本地服务（启动后先到老师主页）
+启动课时表-mac.command   # macOS：同上（源码运行，需要 python3）
 ```
 
 ## 课时费规则
@@ -241,14 +243,39 @@ node tests\home_dom_test.mjs    # 需要 python 生成主页夹具（RE_LESSON_P
 
 desktop/ 是 Electron 外壳：把现有页面装进桌面窗口，并带一个对话面板（默认接 DeepSeek，OpenAI 兼容接口）。
 
-- 数据目录：Windows %APPDATA%\\ReLesson，macOS ~/Library/Application Support/ReLesson（RE_LESSON_HOME 可覆盖）
+- 数据目录：Windows `%APPDATA%\ReLesson`，macOS `~/Library/Application Support/ReLesson`（`RE_LESSON_HOME` 可覆盖）
+- 日志：Windows `%APPDATA%\ReLesson\logs\main.log`，macOS `~/Library/Application Support/ReLesson/logs/main.log`（mac 上也可以用应用菜单「帮助 → 打开日志」）
 - 启动先到**老师主页**（`/`），点进某位老师才进课时表；顶部「老师列表」按钮随时回主页，「刷新」只刷新当前页
-- 开发运行：cd desktop && npm install && npm start（用仓库里的 lesson.py 起后端，需要本机 Python 3.10+ 与 openpyxl）
-- 打包：python scripts/build-sidecar.py 生成 sidecar，再 
-pm run package:win / 
-pm run package:mac
-- 测试：
-pm run smoke（sidecar 冒烟 + 对话工具循环冒烟）
-- CI：.github/workflows/build.yml 在 Windows / macOS 上各跑测试与打包
+- 开发运行：`cd desktop && npm install && npm start`（用仓库里的 lesson.py 起后端，需要本机 Python 3.10+ 与 openpyxl）
+- 打包：`python scripts/build-sidecar.py` 生成 sidecar，再 `npm run package:win` / `npm run package:mac:arm64` / `npm run package:mac:x64`
+- 测试：`npm run smoke`（sidecar 冒烟 + 对话工具循环冒烟）
 - 对话：应用内「设置」填 API Key（系统安全存储加密）；不填时页面功能照常，只是对话不可用
-- 排错：双击后没有窗口时，确认程序放在**普通目录**（如 D:\\ReLesson），不要放在 DSH 工作区或受限目录——工作区 ACL 会让 Chromium 子进程起不来，表现为秒退且无日志；正常位置的日志在 %APPDATA%\\ReLesson\\logs\\main.log
+
+### macOS 版
+
+按芯片选安装包：
+
+- Apple 芯片（M1/M2/M3/M4）：`ReLesson-<版本>-arm64.dmg`
+- Intel 芯片：`ReLesson-<版本>-x64.dmg`（判断方法：苹果菜单 → 关于本机 → 芯片 / 处理器）
+
+安装和首次打开（包是 ad-hoc 签名、**未公证**，macOS 会拦一次）：
+
+1. 打开 dmg，把 ReLesson 拖进「应用程序」；
+2. 首次打开提示「无法验证开发者」时，二选一：
+   - 终端执行 `xattr -dr com.apple.quarantine /Applications/ReLesson.app`（推荐，会连内嵌的 Python 服务一起放行）；
+   - 或：系统设置 → 隐私与安全性 → 仍要打开；
+3. 打开后应看到老师主页；数据在 `~/Library/Application Support/ReLesson`。
+
+详细步骤、检查清单和排错见 [docs/macOS-安装说明.md](docs/macOS-安装说明.md)。不想装 app 也可以源码运行：双击 `启动课时表-mac.command`（需要 Python 3 + openpyxl）。
+
+### 发版（CI）
+
+`.github/workflows/build.yml` 在推 tag `v*` 时跑测试、打三个平台的包，并创建 GitHub Release：
+
+- Windows x64（NSIS 安装包，`windows-latest`）
+- macOS arm64（`macos-14`）
+- macOS x64（`macos-15-intel`）
+
+也可以手动 `workflow_dispatch`；产物在 Actions 任务页的 Artifacts 里（`ReLesson-mac-arm64` / `ReLesson-mac-x64` / `ReLesson-win-x64`）。macOS 包未公证，首次打开需要放行；以后有 Apple 开发者账号时，把 `electron-builder.yml` 的 `identity`/`hardenedRuntime` 换成 Developer ID 并配置公证环境变量即可。
+
+- 排错：双击后没有窗口时，确认程序放在**普通目录**（如 `D:\ReLesson`），不要放在 DSH 工作区或受限目录——工作区 ACL 会让 Chromium 子进程起不来，表现为秒退且无日志。

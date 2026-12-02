@@ -6,10 +6,14 @@ on:
     tags:
       - "v*"
 
+permissions:
+  contents: write
+
 jobs:
   test:
     name: 测试（${{ matrix.os }}）
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -41,17 +45,23 @@ jobs:
           for f in tests/*.mjs; do node "$f"; done
 
   build:
-    name: 打包（${{ matrix.os }}）
+    name: 打包（${{ matrix.os }} / ${{ matrix.arch }}）
     needs: test
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: windows-latest
             platform: win
+            arch: x64
           - os: macos-14
             platform: mac
+            arch: arm64
+          - os: macos-15-intel
+            platform: mac
+            arch: x64
     steps:
       - uses: actions/checkout@v4
 
@@ -64,6 +74,8 @@ jobs:
 
       - name: 构建 sidecar
         working-directory: lesson-tracker/desktop
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
         run: python scripts/build-sidecar.py
 
       - uses: actions/setup-node@v4
@@ -72,24 +84,105 @@ jobs:
 
       - name: 安装前端依赖
         working-directory: lesson-tracker/desktop
-        run: npm install --no-audit --no-fund
+        run: npm ci --no-audit --no-fund
 
       - name: 编译应用
         working-directory: lesson-tracker/desktop
         run: npm run build
 
+      - name: 冒烟测试（后端启动 + 对话工具）
+        working-directory: lesson-tracker/desktop
+        run: npm run smoke
+
       - name: 打包安装文件
         working-directory: lesson-tracker/desktop
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: "false"
-        run: npx electron-builder --config electron-builder.yml --${{ matrix.platform }} --publish never
+        run: npx electron-builder --config electron-builder.yml --${{ matrix.platform }} --${{ matrix.arch }} --publish never
+
+      - name: macOS 签名与产物校验
+        if: matrix.platform == 'mac'
+        working-directory: lesson-tracker/desktop
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP=$(ls -d release/mac*/ReLesson.app | head -1)
+          echo "APP=$APP"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          CS_APP=$(codesign -dv --verbose=2 "$APP" 2>&1)
+          echo "$CS_APP"
+          echo "$CS_APP" | grep -q "Signature=adhoc"
+          SIDE="$APP/Contents/Resources/backend/relesson-backend"
+          codesign --verify --strict "$SIDE"
+          CS_SIDE=$(codesign -dv --verbose=2 "$SIDE" 2>&1)
+          echo "$CS_SIDE"
+          echo "$CS_SIDE" | grep -q "Signature=adhoc"
+          echo "--- sidecar minos ---"
+          vtool -show-build "$SIDE" || true
+          echo "--- Info.plist ---"
+          plutil -p "$APP/Contents/Info.plist" | grep -i -E "MinimumSystemVersion|CFBundleShortVersionString" || true
+          for dmg in release/*.dmg; do
+            echo "检查 $dmg"
+            MOUNT="$RUNNER_TEMP/mnt"
+            mkdir -p "$MOUNT"
+            hdiutil attach "$dmg" -nobrowse -readonly -mountpoint "$MOUNT" >/dev/null
+            test -d "$MOUNT/ReLesson.app"
+            codesign --verify --deep --strict "$MOUNT/ReLesson.app"
+            hdiutil detach "$MOUNT" -quiet
+          done
+
+      - name: macOS 启动冒烟（打包后的 app 真能起来）
+        if: matrix.platform == 'mac'
+        working-directory: lesson-tracker/desktop
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP=$(ls -d release/mac*/ReLesson.app | head -1)
+          rm -rf "$HOME/Library/Application Support/ReLesson"
+          SHOT="$RUNNER_TEMP/app-shot.png"
+          LOG="$HOME/Library/Application Support/ReLesson/logs/main.log"
+          RELESSON_SHOT="$SHOT" "$APP/Contents/MacOS/ReLesson" &
+          PID=$!
+          # 先等后端就绪和页面加载（日志里的「内嵌页面导航」），截图是外壳加载后 4 秒才存
+          for i in $(seq 1 90); do
+            if [ -s "$LOG" ] && grep -q "内嵌页面导航" "$LOG"; then break; fi
+            sleep 1
+          done
+          for i in $(seq 1 30); do
+            [ -s "$SHOT" ] && break
+            sleep 1
+          done
+          kill "$PID" 2>/dev/null || true
+          sleep 1
+          pkill -f "ReLesson.app/Contents/MacOS/ReLesson" 2>/dev/null || true
+          echo "--- main.log ---"
+          cat "$LOG" || true
+          test -s "$SHOT"
+          grep -q "后端就绪" "$LOG"
+          grep -q "内嵌页面导航" "$LOG"
+          grep -q "userData=.*ReLesson" "$LOG"
 
       - name: 上传产物
         uses: actions/upload-artifact@v4
         with:
-          name: ReLesson-${{ matrix.platform }}
+          name: ReLesson-${{ matrix.platform }}-${{ matrix.arch }}
           path: |
             lesson-tracker/desktop/release/*.exe
             lesson-tracker/desktop/release/*.dmg
             lesson-tracker/desktop/release/*.zip
-          if-no-files-found: warn
+          if-no-files-found: error
+
+  release:
+    name: 发布 GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/**/*
+          fail_on_unmatched_files: false

@@ -35,11 +35,17 @@ nsis:
 mac:
   target:
     - target: dmg
-      arch: [arm64]
     - target: zip
-      arch: [arm64]
   category: public.app-category.productivity
-  identity: null
+  # 免费方案：ad-hoc 签名（Apple Silicon 要求二进制至少有效签名），不做公证。
+  # 朋友首次打开需按说明放行一次；以后有 Apple 开发者账号再改成 Developer ID + notarize。
+  identity: "-"
+  hardenedRuntime: false
+  notarize: false
+  # 内嵌的 Python sidecar 不在 Electron 默认签名范围里，必须显式列出来一起签
+  binaries:
+    - Contents/Resources/backend/relesson-backend
+  minimumSystemVersion: "11.0"
   artifactName: ReLesson-${version}-${arch}.${ext}
 
 dmg:

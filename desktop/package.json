@@ -1,7 +1,7 @@
 {
   "name": "relesson-desktop",
   "productName": "ReLesson",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "ReLesson 课时/报销记录工具（Windows / macOS 桌面版）",
   "main": "dist/main/index.js",
@@ -12,13 +12,15 @@
     "start": "npm run build && electron .",
     "smoke": "npm run build:main && node scripts/sidecar-smoke.mjs && node scripts/chat-smoke.mjs",
     "sidecar": "python scripts/build-sidecar.py",
-    "package:win": "npm run build && npx electron-builder --config electron-builder.yml --win --publish never",
-    "package:mac": "npm run build && npx electron-builder --config electron-builder.yml --mac --publish never"
+    "package:win": "npm run build && npx electron-builder --config electron-builder.yml --win --x64 --publish never",
+    "package:mac": "npm run build && npx electron-builder --config electron-builder.yml --mac --publish never",
+    "package:mac:arm64": "npm run build && npx electron-builder --config electron-builder.yml --mac --arm64 --publish never",
+    "package:mac:x64": "npm run build && npx electron-builder --config electron-builder.yml --mac --x64 --publish never"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",
     "electron": "28.0.0",
-    "electron-builder": "^25.1.8",
+    "electron-builder": "^26.18.0",
     "typescript": "^5.7.2",
     "vite": "^6.0.3"
   },
