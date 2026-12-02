@@ -32,7 +32,9 @@ export function pythonCandidates(explicit?: string): string[] {
   if (process.platform === "win32") {
     list.push("python", "py");
   } else {
-    list.push("python3", "/usr/bin/python3", "/opt/homebrew/bin/python3", "python");
+    // macOS 上 python3 常常是系统自带的裸 Python（没有 openpyxl），
+    // 先试 python（Homebrew / setup-python / 用户环境通常带依赖），再退到 python3。
+    list.push("python", "python3", "/usr/bin/python3", "/opt/homebrew/bin/python3");
   }
   const seen = new Set<string>();
   return list.filter((item): item is string => {
