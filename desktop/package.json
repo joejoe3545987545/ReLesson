@@ -1,7 +1,7 @@
 {
   "name": "relesson-desktop",
   "productName": "ReLesson",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
   "description": "ReLesson 课时/报销记录工具（Windows / macOS 桌面版）",
   "main": "dist/main/index.js",
@@ -19,7 +19,7 @@
   },
   "devDependencies": {
     "@types/node": "^22.10.0",
-    "electron": "28.0.0",
+    "electron": "^28.3.3",
     "electron-builder": "^26.18.0",
     "typescript": "^5.7.2",
     "vite": "^6.0.3"

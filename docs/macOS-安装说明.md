@@ -9,7 +9,7 @@
 - 「处理器」写着 **Intel** → 用 **x64** 安装包；
 - 拿不准就选 **x64**：Apple 芯片的 Mac 会提示安装 Rosetta，装完也能跑（只是慢一点）。
 
-安装包文件名长这样：`ReLesson-0.2.0-arm64.dmg` / `ReLesson-0.2.0-x64.dmg`。
+安装包文件名长这样：`ReLesson-0.2.1-arm64.dmg` / `ReLesson-0.2.1-x64.dmg`。
 
 ## 2. 安装
 
