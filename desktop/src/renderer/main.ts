@@ -152,6 +152,13 @@ function openSettings(): void {
   });
 }
 
+// 页面加载成功后一定收起错误遮罩，避免旧错误挡住内容
+frame.addEventListener("load", () => {
+  if (frame.src && frame.src.indexOf("127.0.0.1") >= 0) {
+    errorBox.hidden = true;
+  }
+});
+
 reload.onclick = refreshFrame;
 folders.onclick = () => {
   if (window.relesson && userData) void window.relesson.reveal(userData);

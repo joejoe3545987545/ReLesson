@@ -94,6 +94,14 @@ async function bootBackend(): Promise<BackendHandle> {
   });
   handle.onLog((line) => log(`[backend] ${line}`));
   log(`后端就绪：${handle.baseUrl}`);
+  try {
+    const ping = await fetch(`${handle.baseUrl}/api/ping`, {
+      headers: { "X-ReLesson-Token": handle.token },
+    });
+    log(`后端自检 /api/ping -> ${ping.status}`);
+  } catch (error) {
+    log(`后端自检失败：${String(error)}`);
+  }
   return handle;
 }
 
@@ -172,6 +180,23 @@ function createWindow(): void {
 
   mainWindow.loadFile(indexPath).catch((error) => {
     log(`loadFile 失败：${String(error)}`);
+  });
+
+  // 调试用：设置 RELESSON_SHOT=<png 路径> 时，页面加载完自动截图，便于远程排查
+  mainWindow.webContents.on("did-finish-load", () => {
+    const shot = process.env.RELESSON_SHOT;
+    if (!shot) return;
+    setTimeout(async () => {
+      try {
+        const image = await mainWindow?.webContents.capturePage();
+        if (image) {
+          require("node:fs").writeFileSync(shot, image.toPNG());
+          log(`截图已保存：${shot}`);
+        }
+      } catch (error) {
+        log(`截图失败：${String(error)}`);
+      }
+    }, 4000);
   });
 
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {

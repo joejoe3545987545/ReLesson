@@ -85,6 +85,10 @@ iframe {
   background: #fff;
 }
 
+.error[hidden] {
+  display: none;
+}
+
 .error {
   position: absolute;
   inset: 8px;
