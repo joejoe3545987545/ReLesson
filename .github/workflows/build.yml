@@ -139,32 +139,7 @@ jobs:
         if: matrix.platform == 'mac'
         working-directory: desktop
         shell: bash
-        run: |
-          set -euo pipefail
-          APP=$(ls -d release/mac*/ReLesson.app | head -1)
-          rm -rf "$HOME/Library/Application Support/ReLesson"
-          SHOT="$RUNNER_TEMP/app-shot.png"
-          LOG="$HOME/Library/Application Support/ReLesson/logs/main.log"
-          RELESSON_SHOT="$SHOT" "$APP/Contents/MacOS/ReLesson" &
-          PID=$!
-          # 先等后端就绪和页面加载（日志里的「内嵌页面导航」），截图是外壳加载后 4 秒才存
-          for i in $(seq 1 90); do
-            if [ -s "$LOG" ] && grep -q "内嵌页面导航" "$LOG"; then break; fi
-            sleep 1
-          done
-          for i in $(seq 1 30); do
-            [ -s "$SHOT" ] && break
-            sleep 1
-          done
-          kill "$PID" 2>/dev/null || true
-          sleep 1
-          pkill -f "ReLesson.app/Contents/MacOS/ReLesson" 2>/dev/null || true
-          echo "--- main.log ---"
-          cat "$LOG" || true
-          test -s "$SHOT"
-          grep -q "后端就绪" "$LOG"
-          grep -q "内嵌页面导航" "$LOG"
-          grep -q "userData=.*ReLesson" "$LOG"
+        run: bash scripts/mac-launch-smoke.sh
 
       - name: 上传产物
         uses: actions/upload-artifact@v4
