@@ -106,6 +106,68 @@ const TOOLS = [
       parameters: { type: "object", properties: {} },
     },
   },
+  {
+    type: "function",
+    function: {
+      name: "list_teachers",
+      description: "查看所有老师及其课时/报销统计，也能确认当前老师是谁。",
+      parameters: { type: "object", properties: {} },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "add_teacher",
+      description: "新建一位老师（课时和报销独立管理）。",
+      parameters: {
+        type: "object",
+        properties: { name: { type: "string", description: "老师名字" } },
+        required: ["name"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "select_teacher",
+      description: "切换当前老师，之后的课时/报销都记到这位老师名下。",
+      parameters: {
+        type: "object",
+        properties: { teacher: { type: "string", description: "老师名字或 id" } },
+        required: ["teacher"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "rename_teacher",
+      description: "给老师改名。",
+      parameters: {
+        type: "object",
+        properties: {
+          teacher: { type: "string", description: "老师名字或 id" },
+          name: { type: "string", description: "新名字" },
+        },
+        required: ["teacher", "name"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "delete_teacher",
+      description: "删除老师（数据移到回收站）；confirm=false 时只预览要删什么。",
+      parameters: {
+        type: "object",
+        properties: {
+          teacher: { type: "string", description: "老师名字或 id" },
+          confirm: { type: "boolean" },
+        },
+        required: ["teacher"],
+      },
+    },
+  },
 ];
 
 async function callTool(deps: ChatDeps, name: string, args: unknown): Promise<string> {
@@ -135,7 +197,9 @@ export async function runChat(
       content:
         "你是 ReLesson 的记账助手。用户可以让你记录课时、路费、住宿，或者查询统计。" +
         "需要数据时必须调用工具，不要自己编造金额或条数。" +
+        "用户可能管理多位老师：课时/报销工具默认作用于「当前老师」，要换人先调用 select_teacher 或 list_teachers 确认。" +
         "记录前如果信息不足（缺日期、时间、科目、金额），先问清楚再调用工具。" +
+        "新增或删除老师后，提醒用户回「老师列表」主页查看。" +
         "日期按 YYYY-MM-DD 传给工具。回答用简体中文，简短、直接。",
     },
     ...history,

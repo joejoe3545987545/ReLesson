@@ -14,6 +14,12 @@ contextBridge.exposeInMainWorld("relesson", {
   onChatStatus: (callback: (payload: { id: string; text: string }) => void) => {
     ipcRenderer.on("chat:status", (_event, payload) => callback(payload));
   },
+  onFrameNavigated: (callback: (payload: { url: string }) => void) => {
+    ipcRenderer.on("frame:navigated", (_event, payload) => callback(payload));
+  },
+  onRefreshRequest: (callback: () => void) => {
+    ipcRenderer.on("app:refresh", () => callback());
+  },
   sendChat: (payload: { id: string; text: string; history: unknown[] }) =>
     ipcRenderer.invoke("chat:send", payload),
   getSettings: () => ipcRenderer.invoke("settings:get"),

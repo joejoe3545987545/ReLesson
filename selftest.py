@@ -813,6 +813,205 @@ def run() -> bool:
                 os.environ["RE_LESSON_HOME"] = old_home
         check("未打包时默认用脚本目录", lesson.app_home() is None)
 
+        print("[23] 老师管理（主页 / 多老师隔离 / 回收站）")
+        ws = tmp / "teachers-ws"
+        ws_data = ws / "data"
+        ws_exports = ws / "exports"
+        ws_data.mkdir(parents=True, exist_ok=True)
+        ws_exports.mkdir(parents=True, exist_ok=True)
+        legacy_db = lesson.empty_db()
+        lesson.add_record(legacy_db, "2026-11-26", start="14:00", end="15:30",
+                          subject="数学", students="张三", grade="初二", force=True)
+        lesson.save_db(legacy_db, ws_data)
+        ws_gallery = ws / "课时表总览.html"
+        lesson.write_gallery(legacy_db, ws_exports, ws_gallery, lesson.load_pricing(ws_data))
+        ws_defaults = (ws_data, ws_exports, ws_gallery)
+
+        check("没有名单文件时不凭空建", not (ws / "teachers.json").exists())
+        roster = lesson.ensure_legacy_teacher(ws, ws_defaults)
+        check("历史数据自动接管成默认老师",
+              len(roster["teachers"]) == 1 and roster["teachers"][0]["base"] is None)
+        check("接管不动原数据",
+              lesson.load_db(ws_data)["records"][0]["id"] == "L20261126-01")
+        again = lesson.ensure_legacy_teacher(ws, ws_defaults)
+        check("接管幂等", [t["id"] for t in again["teachers"]] == ["t0"])
+
+        created = lesson.add_teacher(ws, "张三", roster["teachers"][0], ws_defaults)
+        check("新增老师编号递增", created["id"] == "t1" and created["base"] == "teachers/t1")
+        new_data, new_exports, new_gallery = lesson.teacher_paths(ws, created, ws_defaults)
+        check("新老师目录独立", new_data.is_dir() and new_exports.is_dir())
+        check("新老师继承课时费规则", (new_data / "pricing.json").is_file())
+        check("重名被拒",
+              raises(lambda: lesson.add_teacher(ws, "张三", None, ws_defaults), lesson.ConflictError))
+        check("空名字被拒",
+              raises(lambda: lesson.add_teacher(ws, "  ", None, ws_defaults), lesson.ValidationError))
+        check("名字太长被拒",
+              raises(lambda: lesson.add_teacher(ws, "名" * 30, None, ws_defaults), lesson.ValidationError))
+
+        new_db2 = lesson.load_db(new_data)
+        lesson.add_record(new_db2, "2026-11-26", start="09:00", end="10:00",
+                          subject="英语", students="李四", grade="初一", force=True)
+        lesson.save_db(new_db2, new_data)
+        check("两位老师数据互不影响",
+              len(lesson.load_db(ws_data)["records"]) == 1
+              and len(lesson.load_db(new_data)["records"]) == 1)
+
+        renamed = lesson.rename_teacher(ws, "张三", "张三丰")
+        check("改名不动目录",
+              renamed["name"] == "张三丰" and (new_data / "lessons.json").is_file())
+        lesson.select_teacher(ws, "张三丰")
+        check("选择老师会记住", lesson.load_roster(ws)["current"] == created["id"])
+        stats = lesson.teacher_stats(ws, created, ws_defaults)
+        check("统计读的是这位老师的数据", stats["sessions"] == 1)
+        home_html = lesson.build_home_html(ws, lesson.load_roster(ws), ws_defaults)
+        check("主页包含两位老师", "默认老师" in home_html and "张三丰" in home_html)
+        check("主页内嵌令牌占位", "__RELESSON_TOKEN__" in home_html)
+        check("主页有添加老师", "添加老师" in home_html)
+
+        removed = lesson.delete_teacher(ws, "张三丰", ws_defaults)
+        check("删除进回收站", Path(removed["trash"]).is_dir())
+        check("回收站里保留课时文件",
+              any(path.name == "lessons.json" for path in (ws / "trash").rglob("lessons.json")))
+        check("删除后名单少一个", len(removed["teachers"]) == 1)
+        check("删除不影响默认老师", len(lesson.load_db(ws_data)["records"]) == 1)
+
+        server, port = lesson._make_server(ws_data, ws_exports, ws_gallery, 0, token="t1k", root=ws)
+        base = f"http://127.0.0.1:{port}"
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            check("主页无令牌 401", http_get("/")[0] == 401)
+            status_home, body_home = http_get("/?token=t1k")
+            text_home = body_home.decode("utf-8")
+            check("主页可打开", status_home == 200)
+            check("主页内嵌真实令牌", '"token": "t1k"' in text_home and "__RELESSON_TOKEN__" not in text_home)
+            check("主页列出老师", "默认老师" in text_home)
+            check("主页有添加按钮", "添加老师" in text_home)
+
+            status, body = http_post(
+                "/api/teachers", {"action": "create", "name": "李四"},
+                {"X-ReLesson-Token": "t1k"},
+            )
+            created_body = json.loads(body)
+            li4 = next((item for item in created_body["teachers"] if item["name"] == "李四"), None)
+            check("接口：新建老师", status == 200 and created_body["ok"] and li4 is not None, body[:160])
+            check("接口：新老师带独立目录", li4 and li4["base"] == "teachers/" + li4["id"])
+
+            status, body = http_get(f"/t/{li4['id']}/?token=t1k")
+            text_page = body.decode("utf-8")
+            check("老师页可打开", status == 200)
+            check("老师页带老师信息", '"name": "李四"' in text_page)
+            check("老师页接口挂在自己前缀下", f'"/t/{li4["id"]}"' in text_page)
+            check("老师页有返回老师列表", "老师列表" in text_page)
+            check("老师页缺令牌 401", http_get(f"/t/{li4['id']}/")[0] == 401)
+            check("老师页接口缺令牌 403", http_get(f"/t/{li4['id']}/api/ping")[0] == 403)
+            check("未知老师 404", http_get("/t/nope/?token=t1k")[0] == 404)
+            status_redirect, _ = http_get(f"/t/{li4['id']}?token=t1k")
+            check("少斜杠会跳转", status_redirect == 200)
+
+            status, body = http_post(
+                f"/t/{li4['id']}/api/tool",
+                {"name": "add_lesson_text",
+                 "arguments": {"text": "11月27号上午9点到10点 语文 王五 高一"}},
+                {"X-ReLesson-Token": "t1k"},
+            )
+            check("老师页接口能写课时", status == 200 and json.loads(body)["ok"], body[:160])
+            li4_data = lesson.teacher_paths(
+                ws, lesson.find_teacher(lesson.load_roster(ws), li4["id"]), ws_defaults
+            )[0]
+            check("课时写到该老师目录", len(lesson.load_db(li4_data)["records"]) == 1)
+            check("别的老师不受影响", len(lesson.load_db(ws_data)["records"]) == 1)
+
+            status, body = http_get("/api/teachers", {"X-ReLesson-Token": "t1k"})
+            listing = json.loads(body)
+            check("接口：老师列表带统计",
+                  status == 200 and listing["ok"] and len(listing["teachers"]) == 2)
+            check("接口：统计条数对得上",
+                  any(item["name"] == "李四" and item["sessions"] == 1 for item in listing["teachers"]))
+            check("接口：合计与名单一致",
+                  listing["total"]["sessions"] == 2, json.dumps(listing["total"], ensure_ascii=False))
+
+            status, body = http_post(
+                "/api/teachers", {"action": "rename", "id": li4["id"], "name": "李四丰"},
+                {"X-ReLesson-Token": "t1k"},
+            )
+            check("接口：改名", status == 200 and json.loads(body)["teacher"]["name"] == "李四丰")
+            status, body = http_post(
+                "/api/teachers", {"action": "select", "id": li4["id"]},
+                {"X-ReLesson-Token": "t1k"},
+            )
+            check("接口：切换当前老师", status == 200 and json.loads(body)["current"] == li4["id"])
+
+            status, body = http_post(
+                "/api/teachers", {"action": "delete", "id": li4["id"]},
+                {"X-ReLesson-Token": "t1k"},
+            )
+            preview = json.loads(body)
+            check("接口：删除先预览",
+                  preview.get("preview") is True and preview.get("sessions") == 1, body[:160])
+            status, body = http_post(
+                "/api/teachers", {"action": "delete", "id": li4["id"], "confirm": True},
+                {"X-ReLesson-Token": "t1k"},
+            )
+            after_delete = json.loads(body)
+            check("接口：确认删除",
+                  status == 200 and all(item["name"] != "李四丰" for item in after_delete["teachers"]))
+            check("接口：删完回到剩下的老师",
+                  after_delete["current"] == "t0", str(after_delete["current"]))
+            check("删除后回收站里有两份",
+                  len([p for p in (ws / "trash").iterdir() if p.is_dir()]) >= 2)
+
+            status, body = http_post(
+                "/api/tool", {"name": "list_teachers", "arguments": {}},
+                {"X-ReLesson-Token": "t1k"},
+            )
+            check("工具：列老师", status == 200 and json.loads(body)["ok"])
+            status, body = http_post(
+                "/api/tool", {"name": "add_teacher", "arguments": {"name": "王老师"}},
+                {"X-ReLesson-Token": "t1k"},
+            )
+            check("工具：新建老师", status == 200 and json.loads(body)["teacher"]["name"] == "王老师")
+            status, body = http_post(
+                "/api/tool", {"name": "select_teacher", "arguments": {"teacher": "默认老师"}},
+                {"X-ReLesson-Token": "t1k"},
+            )
+            check("工具：切换老师", status == 200 and json.loads(body)["teacher"]["name"] == "默认老师")
+            status, body = http_post(
+                "/api/tool", {"name": "delete_teacher", "arguments": {"teacher": "王老师"}},
+                {"X-ReLesson-Token": "t1k"},
+            )
+            check("工具：删老师先预览", json.loads(body).get("preview") is True)
+            status, body = http_post(
+                "/api/tool",
+                {"name": "delete_teacher", "arguments": {"teacher": "王老师", "confirm": True}},
+                {"X-ReLesson-Token": "t1k"},
+            )
+            check("工具：确认删老师",
+                  status == 200 and json.loads(body)["deleted"]["name"] == "王老师")
+
+            # 无前缀接口按「当前老师」落数据（对话走的就是这条路）
+            status, body = http_post(
+                "/api/tool",
+                {"name": "add_lesson_text", "arguments": {"text": "11月28号上午9点到10点 物理 赵六 高二"}},
+                {"X-ReLesson-Token": "t1k"},
+            )
+            check("对话接口写当前老师", status == 200 and json.loads(body)["ok"], body[:160])
+            check("对话接口只写当前老师",
+                  len(lesson.load_db(ws_data)["records"]) == 2)
+            status, body = http_post(
+                "/api/tool", {"name": "list_lessons", "arguments": {"teacher": "默认老师"}},
+                {"X-ReLesson-Token": "t1k"},
+            )
+            check("工具：指定老师查课时",
+                  status == 200 and len(json.loads(body)["records"]) == 2, body[:120])
+            status, body = http_post(
+                "/api/tool", {"name": "list_lessons", "arguments": {"teacher": "不存在"}},
+                {"X-ReLesson-Token": "t1k"},
+            )
+            check("工具：老师不存在会报错", status == 400)
+        finally:
+            server.shutdown()
+            server.server_close()
+
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

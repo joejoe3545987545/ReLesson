@@ -26,6 +26,8 @@ declare global {
       onError: (callback: (payload: { message: string; logFile: string }) => void) => void;
       onDataChanged: (callback: () => void) => void;
       onChatStatus: (callback: (payload: { id: string; text: string }) => void) => void;
+      onFrameNavigated: (callback: (payload: { url: string }) => void) => void;
+      onRefreshRequest: (callback: () => void) => void;
       sendChat: (payload: { id: string; text: string; history: unknown[] }) => Promise<{
         ok: boolean;
         reply?: string;
@@ -49,6 +51,7 @@ const errorBox = $<HTMLDivElement>("error");
 const errorText = $<HTMLPreElement>("error-text");
 const openLog = $<HTMLButtonElement>("open-log");
 const reload = $<HTMLButtonElement>("reload");
+const homeButton = $<HTMLButtonElement>("home");
 const folders = $<HTMLButtonElement>("folders");
 const chatToggle = $<HTMLButtonElement>("chat-toggle");
 const chatPanel = $<HTMLElement>("chat");
@@ -66,6 +69,7 @@ const setCancel = $<HTMLButtonElement>("set-cancel");
 const setClear = $<HTMLButtonElement>("set-clear");
 
 let currentPageUrl = "";
+let frameUrl = "";
 let userData = "";
 let history: unknown[] = [];
 let items: ChatItem[] = [];
@@ -73,6 +77,7 @@ let items: ChatItem[] = [];
 function showPage(info: BackendInfo): void {
   if (!info.pageUrl) return;
   currentPageUrl = info.pageUrl;
+  frameUrl = "";
   frame.src = info.pageUrl;
   status.textContent = "已连接本地服务";
   status.classList.add("ok");
@@ -97,7 +102,7 @@ function renderChat(): void {
     const hint = document.createElement("div");
     hint.className = "hint";
     hint.textContent =
-      "可以直接说：「11月26号下午2点到4点 数学 张三 初二」「11月3号到5号路费120」「这个月课时费多少」";
+      "可以直接说：「11月26号下午2点到4点 数学 张三 初二」「11月3号到5号路费120」「新建一个老师李四」「切到李四」";
     chatBody.appendChild(hint);
     return;
   }
@@ -138,7 +143,9 @@ async function send(): Promise<void> {
 }
 
 function refreshFrame(): void {
-  if (currentPageUrl) frame.src = currentPageUrl;
+  // 刷新当前内嵌页面（可能已经进到某位老师的课时表），拿不到地址才回主页
+  const target = frameUrl || currentPageUrl;
+  if (target) frame.src = target;
 }
 
 function openSettings(): void {
@@ -160,6 +167,10 @@ frame.addEventListener("load", () => {
 });
 
 reload.onclick = refreshFrame;
+homeButton.onclick = () => {
+  frameUrl = "";
+  if (currentPageUrl) frame.src = currentPageUrl;
+};
 folders.onclick = () => {
   if (window.relesson && userData) void window.relesson.reveal(userData);
 };
@@ -204,6 +215,10 @@ if (window.relesson) {
   window.relesson.onReady(showPage);
   window.relesson.onError(({ message, logFile }) => showError(message, logFile));
   window.relesson.onDataChanged(() => refreshFrame());
+  window.relesson.onFrameNavigated(({ url }) => {
+    frameUrl = url;
+  });
+  window.relesson.onRefreshRequest(() => refreshFrame());
   window.relesson.onChatStatus(({ id, text }) => {
     if (id) status.textContent = text;
   });

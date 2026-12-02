@@ -1,0 +1,191 @@
+// 老师主页（启动页）的回归测试：卡片渲染、转义、新增/改名/删除请求。
+// 用法：node lesson-tracker/tests/home_dom_test.mjs
+// 需要 python 才能现场生成主页夹具（RE_LESSON_PYTHON 可指定解释器）。
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { createContext, runInContext } from 'node:vm';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const here = dirname(fileURLToPath(import.meta.url));
+const repoRoot = join(here, '..');
+const lessonPy = join(repoRoot, 'lesson.py');
+const python = process.env.RE_LESSON_PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
+
+let passed = 0;
+const failures = [];
+function check(name, ok, detail) {
+  if (ok) { passed += 1; console.log('  ok   ' + name); }
+  else { failures.push(name + (detail ? ' → ' + detail : '')); console.log('  FAIL ' + name + (detail ? ' → ' + detail : '')); }
+}
+
+const tmp = mkdtempSync(join(tmpdir(), 'rel-home-'));
+const homeFile = join(tmp, 'home.html');
+
+function generateHome() {
+  const env = { ...process.env };
+  try {
+    execFileSync(python, [
+      lessonPy, 'home',
+      '--out', homeFile,
+      '--data-dir', join(tmp, 'data'),
+      '--export-dir', join(tmp, 'exports'),
+    ], { cwd: repoRoot, env, stdio: 'pipe' });
+  } catch (error) {
+    console.error('生成主页夹具失败：' + String(error && error.message));
+    console.error('可以用 RE_LESSON_PYTHON=<python 路径> 指定解释器');
+    process.exit(1);
+  }
+  return readFileSync(homeFile, 'utf8');
+}
+
+function loadHome(data) {
+  const html = generateHome();
+  const begin = html.indexOf('/* HOME-BEGIN */');
+  const end = html.indexOf('/* HOME-END */');
+  if (begin < 0 || end < 0) throw new Error('主页里找不到 HOME-BEGIN/HOME-END 标记');
+  const block = html.slice(begin, end);
+  const calls = { fetches: [], prompts: [], confirms: [] };
+  const elements = {
+    'home-data': { textContent: JSON.stringify(data) },
+    'teacher-list': { innerHTML: '', addEventListener() {} },
+    'home-total': { textContent: '' },
+    'toast': { textContent: '', style: {} },
+    'teacher-name': { value: '' },
+    'add-teacher': { addEventListener() {} },
+  };
+  const sandbox = {
+    document: { getElementById: (id) => elements[id] || null },
+    location: { href: '', protocol: 'http:' },
+    window: {
+      prompt: (label) => { calls.prompts.push(label); return calls.promptAnswer; },
+      confirm: (text) => { calls.confirms.push(text); return calls.confirmAnswer !== false; },
+    },
+    fetch(url, options) {
+      calls.fetches.push({ url: String(url), body: options && options.body ? JSON.parse(options.body) : null });
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: () => Promise.resolve({ ok: true, teachers: data.teachers || [] }),
+      });
+    },
+    setTimeout: (fn) => { if (typeof fn === 'function') return 0; return 0; },
+    clearTimeout: () => {},
+    console,
+  };
+  createContext(sandbox);
+  runInContext(block, sandbox, { filename: 'home.js' });
+  return { sandbox, elements, calls };
+}
+
+const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+const fixture = {
+  teachers: [
+    {
+      id: 't0', name: '默认老师', color: '#2f5597', sessions: 31, students: 41, minutes: 3120,
+      amount: 3593.75, expenses: 1323.97, expense_count: 4, last_date: '2026-11-29', error: '',
+    },
+    {
+      id: 't1', name: '张三', color: '#c2410c', sessions: 0, students: 0, minutes: 0,
+      amount: 0, expenses: 0, expense_count: 0, last_date: '', error: '',
+    },
+  ],
+  token: '',
+};
+
+try {
+  // 1. 卡片渲染：统计、按钮、空状态
+  {
+    const { sandbox, elements } = loadHome(fixture);
+    const html = sandbox.cardHtml(fixture.teachers[0]);
+    check('卡片有名字', html.indexOf('默认老师') >= 0);
+    check('卡片有节数', html.indexOf('31') >= 0);
+    check('卡片有课时费', html.indexOf('¥3,593.75') >= 0, html.slice(0, 120));
+    check('卡片有报销', html.indexOf('¥1,323.97') >= 0);
+    check('卡片有最近上课', html.indexOf('2026年11月29日') >= 0, html.slice(0, 200));
+    check('卡片有三个操作', (html.match(/data-action=/g) || []).length === 3);
+    check('进入按钮带老师 id', html.indexOf('data-action="enter" data-id="t0"') >= 0);
+    check('没有记录时显示还没有记录', sandbox.cardHtml(fixture.teachers[1]).indexOf('还没有记录') >= 0);
+
+    sandbox.renderHome(fixture.teachers);
+    check('渲染两位老师', elements['teacher-list'].innerHTML.split('class="card"').length - 1 === 2);
+    check('合计显示两位老师', elements['home-total'].textContent.indexOf('2 位老师') === 0,
+      elements['home-total'].textContent);
+    check('合计节数', elements['home-total'].textContent.indexOf('31 节') >= 0,
+      elements['home-total'].textContent);
+
+    sandbox.renderHome([]);
+    check('空名单显示空状态', elements['teacher-list'].innerHTML.indexOf('还没有老师') >= 0);
+    check('空名单合计', elements['home-total'].textContent === '还没有老师', elements['home-total'].textContent);
+  }
+
+  // 2. 名字转义：不能把用户输入当 HTML
+  {
+    const { sandbox } = loadHome(fixture);
+    const html = sandbox.cardHtml({ id: 't9', name: '<b>坏</b>', color: '#333', sessions: 0 });
+    check('名字里的标签被转义', html.indexOf('<b>坏</b>') < 0 && html.indexOf('&lt;b&gt;') >= 0, html.slice(0, 160));
+  }
+
+  // 3. 进入链接：带老师 id，有 token 时带 token
+  {
+    const plain = loadHome(fixture);
+    check('进入链接', plain.sandbox.teacherLink('t1') === '/t/t1/', plain.sandbox.teacherLink('t1'));
+    const withToken = loadHome({ ...fixture, token: 't0k' });
+    check('进入链接带 token', withToken.sandbox.teacherLink('t1') === '/t/t1/?token=t0k',
+      withToken.sandbox.teacherLink('t1'));
+    withToken.sandbox.enterTeacher('t1');
+    check('进入老师会跳转', withToken.sandbox.location.href === '/t/t1/?token=t0k', withToken.sandbox.location.href);
+  }
+
+  // 4. 新增 / 改名 / 删除
+  {
+    const { sandbox, elements, calls } = loadHome(fixture);
+    elements['teacher-name'].value = '李四';
+    const pending = sandbox.addTeacher();
+    check('新增会发请求', calls.fetches.length === 1);
+    check('新增请求体', JSON.stringify(calls.fetches[0].body) === JSON.stringify({ action: 'create', name: '李四' }),
+      JSON.stringify(calls.fetches[0].body));
+    check('新增接口地址', calls.fetches[0].url === '/api/teachers', calls.fetches[0].url);
+    await pending;
+    await tick();
+
+    calls.promptAnswer = '王五';
+    await sandbox.renameTeacher('t1', '张三');
+    const rename = calls.fetches[calls.fetches.length - 1];
+    check('改名请求体', rename.body.action === 'rename' && rename.body.id === 't1' && rename.body.name === '王五',
+      JSON.stringify(rename.body));
+
+    calls.confirmAnswer = false;
+    const before = calls.fetches.length;
+    await sandbox.deleteTeacher('t1', '张三', 3);
+    check('删除要确认', calls.confirms.length === 1 && calls.confirms[0].indexOf('张三') >= 0, String(calls.confirms));
+    check('取消确认就不请求', calls.fetches.length === before);
+
+    calls.confirmAnswer = true;
+    await sandbox.deleteTeacher('t1', '张三', 3);
+    const deletion = calls.fetches[calls.fetches.length - 1];
+    check('删除请求体', deletion.body.action === 'delete' && deletion.body.id === 't1' && deletion.body.confirm === true,
+      JSON.stringify(deletion.body));
+  }
+
+  // 5. 失败时不静默：抓不到服务要提示
+  {
+    const { sandbox, elements } = loadHome(fixture);
+    sandbox.fetch = () => Promise.reject(new Error('boom'));
+    elements['teacher-name'].value = '李四';
+    await sandbox.addTeacher();
+    await tick();
+    check('请求失败有提示', elements['toast'].textContent.indexOf('操作失败') === 0, elements['toast'].textContent);
+  }
+} finally {
+  rmSync(tmp, { recursive: true, force: true });
+}
+
+console.log('');
+console.log(passed + ' passed, ' + failures.length + ' failed');
+if (failures.length) {
+  for (const item of failures) console.log('  - ' + item);
+  process.exit(1);
+}

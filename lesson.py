@@ -28,6 +28,7 @@ import sys
 import webbrowser
 from datetime import date, datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP
+from html import escape as html_escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 from pathlib import Path
@@ -402,6 +403,314 @@ def save_db(db: dict, data_dir) -> Path:
     db["updated_at"] = now_iso()
     _atomic_write_json(path, db)
     return path
+
+
+# --------------------------------------------------------------------------
+# 老师名单（一个老师 = 一套 data / exports / 总览页）
+#   base 为空表示历史数据老师：沿用原来的 data、exports 和总览页，不搬文件。
+# --------------------------------------------------------------------------
+ROSTER_FILE = "teachers.json"
+TRASH_DIR = "trash"
+TEACHER_NAME_LIMIT = 24
+TEACHER_COLORS = ("#2f5597", "#c2410c", "#15803d", "#7c3aed", "#be185d", "#0f766e")
+
+
+def empty_roster() -> dict:
+    return {"schema": 1, "updated_at": None, "current": None, "teachers": []}
+
+
+def _clean_teacher_name(value) -> str:
+    text = re.sub(r"[\x00-\x1f\x7f]", "", str(value or "")).strip()
+    if not text:
+        raise ValidationError("老师名字不能为空")
+    if len(text) > TEACHER_NAME_LIMIT:
+        raise ValidationError(f"老师名字最多 {TEACHER_NAME_LIMIT} 个字")
+    return text
+
+
+def load_roster(root) -> dict:
+    path = Path(root) / ROSTER_FILE
+    if not path.exists():
+        return empty_roster()
+    try:
+        roster = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise LessonError(
+            f"老师名单读取失败（原文件未改动，可用 {ROSTER_FILE}.bak 恢复）：{exc}"
+        ) from exc
+    if not isinstance(roster, dict) or not isinstance(roster.get("teachers"), list):
+        raise LessonError("老师名单结构异常：缺少 teachers 数组")
+    teachers = []
+    for item in roster["teachers"]:
+        if not isinstance(item, dict):
+            continue
+        tid = str(item.get("id") or "").strip()
+        name = str(item.get("name") or "").strip()
+        if not tid or not name:
+            continue
+        base = item.get("base")
+        teachers.append(
+            {
+                "id": tid,
+                "name": name,
+                "color": str(item.get("color") or ""),
+                "created_at": item.get("created_at"),
+                "base": str(base).strip() if isinstance(base, str) and base.strip() else None,
+            }
+        )
+    roster["teachers"] = teachers
+    roster.setdefault("schema", 1)
+    roster.setdefault("current", None)
+    roster.setdefault("updated_at", None)
+    return roster
+
+
+def save_roster(root, roster: dict) -> Path:
+    path = Path(root) / ROSTER_FILE
+    roster["schema"] = 1
+    roster["updated_at"] = now_iso()
+    _atomic_write_json(path, roster)
+    return path
+
+
+def find_teacher(roster: dict, ref) -> dict | None:
+    """按 id 或名字找老师（名字精确匹配，忽略首尾空格）。"""
+    key = str(ref or "").strip()
+    if not key:
+        return None
+    for teacher in roster.get("teachers", []):
+        if teacher.get("id") == key:
+            return teacher
+    for teacher in roster.get("teachers", []):
+        if teacher.get("name") == key:
+            return teacher
+    return None
+
+
+def current_teacher(roster: dict) -> dict | None:
+    teacher = find_teacher(roster, roster.get("current"))
+    if teacher is not None:
+        return teacher
+    teachers = roster.get("teachers") or []
+    return teachers[0] if teachers else None
+
+
+def teacher_base(root, teacher) -> Path:
+    """老师的工作区目录：新老师在 <root>/teachers/<id>，历史数据老师就是 root。"""
+    root_path = Path(root).resolve()
+    base = (teacher or {}).get("base")
+    if not base:
+        return root_path
+    target = (root_path / base).resolve()
+    if target != root_path and root_path not in target.parents:
+        raise LessonError(f"老师目录不在数据根目录里：{base}")
+    return target
+
+
+def teacher_paths(root, teacher, defaults) -> tuple[Path, Path, Path]:
+    """返回 (数据目录, 导出目录, 总览页)。defaults 是历史数据老师用的三个路径。"""
+    data_dir, export_dir, gallery_file = (Path(item) for item in defaults)
+    if not teacher or not teacher.get("base"):
+        return data_dir, export_dir, gallery_file
+    base = teacher_base(root, teacher)
+    return base / "data", base / "exports", base / "课时表总览.html"
+
+
+def next_teacher_id(roster: dict, root) -> str:
+    used = {str(item.get("id")) for item in roster.get("teachers", [])}
+    number = 1
+    while True:
+        candidate = f"t{number}"
+        if candidate not in used and not (Path(root) / "teachers" / candidate).exists():
+            return candidate
+        number += 1
+
+
+def ensure_legacy_teacher(root, defaults) -> dict:
+    """第一次启用老师管理时，把已有的课时数据接管成「默认老师」，不动任何文件。
+
+    名单文件存在时不接管（哪怕老师已被删光），避免删完又自动冒出来。
+    """
+    root_path = Path(root)
+    if (root_path / ROSTER_FILE).exists():
+        return load_roster(root_path)
+    data_dir = Path(defaults[0])
+    if not (data_dir / "lessons.json").is_file():
+        return empty_roster()
+    roster = empty_roster()
+    roster["teachers"] = [
+        {
+            "id": "t0",
+            "name": "默认老师",
+            "color": TEACHER_COLORS[0],
+            "created_at": now_iso(),
+            "base": None,
+        }
+    ]
+    roster["current"] = "t0"
+    save_roster(root_path, roster)
+    return roster
+
+
+def add_teacher(root, name, template_teacher=None, defaults=None) -> dict:
+    root = Path(root)
+    roster = load_roster(root)
+    clean = _clean_teacher_name(name)
+    for teacher in roster.get("teachers", []):
+        if teacher.get("name") == clean:
+            raise ConflictError(f"已经有同名老师：{clean}")
+    tid = next_teacher_id(roster, root)
+    base_dir = root / "teachers" / tid
+    (base_dir / "data").mkdir(parents=True, exist_ok=True)
+    (base_dir / "exports").mkdir(parents=True, exist_ok=True)
+    # 新老师继承当前老师的课时费规则（单价通常一样，不必从零填）
+    pricing_target = base_dir / "data" / "pricing.json"
+    copied = False
+    if template_teacher is not None and defaults is not None:
+        src = teacher_paths(root, template_teacher, defaults)[0] / "pricing.json"
+        if src.is_file():
+            shutil.copy2(src, pricing_target)
+            copied = True
+    if not copied:
+        save_pricing(empty_pricing(), base_dir / "data")
+    teacher = {
+        "id": tid,
+        "name": clean,
+        "color": TEACHER_COLORS[len(roster.get("teachers", [])) % len(TEACHER_COLORS)],
+        "created_at": now_iso(),
+        "base": f"teachers/{tid}",
+    }
+    roster.setdefault("teachers", []).append(teacher)
+    roster["current"] = tid
+    save_roster(root, roster)
+    return teacher
+
+
+def rename_teacher(root, ref, name) -> dict:
+    roster = load_roster(root)
+    teacher = find_teacher(roster, ref)
+    if teacher is None:
+        raise NotFoundError(f"找不到老师：{ref}")
+    clean = _clean_teacher_name(name)
+    for other in roster.get("teachers", []):
+        if other.get("id") != teacher["id"] and other.get("name") == clean:
+            raise ConflictError(f"已经有同名老师：{clean}")
+    teacher["name"] = clean
+    save_roster(root, roster)
+    return teacher
+
+
+def select_teacher(root, ref) -> dict:
+    roster = load_roster(root)
+    teacher = find_teacher(roster, ref)
+    if teacher is None:
+        raise NotFoundError(f"找不到老师：{ref}")
+    roster["current"] = teacher["id"]
+    save_roster(root, roster)
+    return teacher
+
+
+def delete_teacher(root, ref, defaults=None) -> dict:
+    """把老师整个工作区移到 trash/（可手动找回），名单里删掉。"""
+    root = Path(root)
+    roster = load_roster(root)
+    teacher = find_teacher(roster, ref)
+    if teacher is None:
+        raise NotFoundError(f"找不到老师：{ref}")
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    trash = root / TRASH_DIR / f"{teacher['id']}-{stamp}"
+    suffix = 2
+    while trash.exists():
+        trash = root / TRASH_DIR / f"{teacher['id']}-{stamp}-{suffix}"
+        suffix += 1
+    trash.mkdir(parents=True, exist_ok=True)
+    moved: list[tuple[Path, Path]] = []
+    try:
+        if teacher.get("base"):
+            source = teacher_base(root, teacher)
+            if source.exists():
+                target = trash / "workspace"
+                shutil.move(str(source), str(target))
+                moved.append((source, target))
+        else:
+            if not defaults:
+                raise LessonError("删除历史数据老师需要知道数据目录")
+            data_dir, export_dir, gallery_file = (Path(item) for item in defaults)
+            for source in (data_dir, export_dir, gallery_file):
+                if not source.exists():
+                    continue
+                target = trash / source.name
+                if target.exists():
+                    target = trash / (source.name + "-2")
+                shutil.move(str(source), str(target))
+                moved.append((source, target))
+    except OSError as exc:
+        for source, target in reversed(moved):
+            try:
+                source.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(target), str(source))
+            except OSError:
+                pass
+        raise LessonError(
+            f"删除失败（数据没丢）：{exc.strerror or exc}；"
+            "如果 Excel/WPS 正开着这位老师的表格，先关掉再试"
+        ) from exc
+    roster["teachers"] = [item for item in roster.get("teachers", []) if item["id"] != teacher["id"]]
+    remaining = roster.get("teachers") or []
+    if roster.get("current") == teacher["id"]:
+        roster["current"] = remaining[0]["id"] if remaining else None
+    save_roster(root, roster)
+    return {
+        "teacher": teacher,
+        "trash": str(trash),
+        "current": roster.get("current"),
+        "teachers": remaining,
+    }
+
+
+def teacher_stats(root, teacher, defaults) -> dict:
+    """主页卡片用的统计（读不到就当空数据，单张卡出错不影响整页）。"""
+    data_dir, _export_dir, _gallery = teacher_paths(root, teacher, defaults)
+    data_dir = Path(data_dir)
+    stats = {
+        "id": teacher["id"],
+        "name": teacher["name"],
+        "color": teacher.get("color") or TEACHER_COLORS[0],
+        "base": teacher.get("base"),
+        "created_at": teacher.get("created_at"),
+        "dir_exists": data_dir.is_dir(),
+        "sessions": 0,
+        "students": 0,
+        "minutes": 0,
+        "hours": 0.0,
+        "amount": 0.0,
+        "expenses": 0.0,
+        "expense_count": 0,
+        "last_date": "",
+        "error": "",
+    }
+    try:
+        db = load_db(data_dir)
+        summary = summarize(db.get("records", []), load_pricing(data_dir))
+        stats.update(summary)
+        stats["last_date"] = max(
+            (str(record.get("date") or "") for record in db.get("records", [])),
+            default="",
+        )
+        stats["hours"] = round(summary["minutes"] / 60, 2)
+    except LessonError:
+        stats["error"] = "课时数据异常"
+    try:
+        expenses = load_expenses(data_dir).get("expenses", [])
+        stats["expenses"] = summarize_expenses(expenses)["total"]
+        stats["expense_count"] = len(expenses)
+    except LessonError:
+        stats["error"] = (stats["error"] + "；报销数据异常").strip("；")
+    return stats
+
+
+def roster_stats(root, roster, defaults) -> list[dict]:
+    return [teacher_stats(root, teacher, defaults) for teacher in roster.get("teachers", [])]
 
 
 # --------------------------------------------------------------------------
@@ -2539,7 +2848,7 @@ GALLERY_TEMPLATE = r"""<!doctype html>
 </head>
 <body>
 <header>
-  <div class="title-row"><h1>课时表总览</h1><span class="updated">数据更新：__GENERATED_AT__</span><span class="updated" id="service-state"></span></div>
+  <div class="title-row"><a class="btn" id="home-link" href="/" style="display:none">← 老师列表</a><h1 id="page-title">课时表总览</h1><span class="updated">数据更新：__GENERATED_AT__</span><span class="updated" id="service-state"></span></div>
   <div class="rate-line" id="rate-line"></div>
   <div class="stats" id="stats"></div>
   <div class="toolbar">
@@ -2586,6 +2895,23 @@ const DATA = JSON.parse(document.getElementById('lesson-data').textContent);
   }
 const PRICING = DATA.pricing || { tiers: [] };
 const WEEKDAYS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+const TEACHER = DATA.teacher || null;
+
+// 老师页：标题带上老师名字，并露出「返回老师列表」（静态文件打开时没有本地服务，直接隐藏）。
+(function initTeacherHeader() {
+  if (!TEACHER) return;
+  try {
+    const heading = document.getElementById('page-title');
+    if (heading) heading.textContent = '课时表总览 · ' + TEACHER.name;
+    document.title = TEACHER.name + ' · 课时表总览';
+    const back = document.getElementById('home-link');
+    if (back && location.protocol !== 'file:') {
+      const home = DATA.homeLink || '/';
+      back.href = DATA.token ? home + '?token=' + encodeURIComponent(DATA.token) : home;
+      back.style.display = '';
+    }
+  } catch (error) { /* 忽略 */ }
+})();
 
 function esc(value) {
   return String(value == null ? '' : value).replace(/[&<>"']/g, function (c) {
@@ -2650,7 +2976,11 @@ let allTo = '';
 
 function clone(obj) { return JSON.parse(JSON.stringify(obj)); }
 function apiBase() {
-  return (location.protocol === 'http:' || location.protocol === 'https:') ? '' : 'http://127.0.0.1:8765';
+  // 老师页由 /t/<id>/ 提供，接口和导出都挂在这个前缀下；静态文件打开时回落到本地服务。
+  const http = location.protocol === 'http:' || location.protocol === 'https:';
+  const prefix = (typeof DATA !== 'undefined' && DATA && DATA.apiPrefix) || '';
+  if (prefix) return http ? prefix : 'http://127.0.0.1:8765' + prefix;
+  return http ? '' : 'http://127.0.0.1:8765';
 }
 const API_URL = apiBase() + '/api/pricing';
 
@@ -2661,9 +2991,6 @@ function showToast(text) {
   toast.style.display = 'block';
   clearTimeout(showToast.timer);
   showToast.timer = setTimeout(function () { toast.style.display = 'none'; }, 2800);
-}
-function apiBase() {
-  return (location.protocol === 'http:' || location.protocol === 'https:') ? '' : 'http://127.0.0.1:8765';
 }
 function openViaServer(url) {
   showToast('正在用系统程序打开…');
@@ -2715,7 +3042,7 @@ function syncMasterLink() {
     const params = [];
     if (allFrom) params.push('from=' + encodeURIComponent(allFrom));
     if (allTo) params.push('to=' + encodeURIComponent(allTo));
-    link.href = '/api/export-range?' + params.join('&');
+    link.href = apiBase() + '/api/export-range?' + params.join('&');
     link.textContent = '导出区间总表';
   } else {
     link.textContent = '打开总表 Excel';
@@ -4052,6 +4379,238 @@ restoreViewFromServer();
 
 
 # --------------------------------------------------------------------------
+# 老师主页（启动页）：列出所有老师，添加 / 改名 / 删除 / 进入
+# --------------------------------------------------------------------------
+HOME_TEMPLATE = r"""<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>老师管理 · ReLesson</title>
+<style>
+  :root { --ink:#1f2937; --muted:#6b7280; --line:#d7dce4; --head:#dbe5f4; --accent:#2f5597; --bg:#f4f6f9; --card:#fff; }
+  * { box-sizing:border-box; }
+  body { margin:0; color:var(--ink); background:var(--bg); font-family:"Microsoft YaHei","PingFang SC",system-ui,-apple-system,sans-serif; font-size:14px; }
+  header { background:var(--card); border-bottom:1px solid var(--line); padding:20px 26px 16px; }
+  .title-row { display:flex; align-items:baseline; gap:12px; flex-wrap:wrap; }
+  .brand { font-weight:700; color:var(--accent); letter-spacing:.5px; }
+  h1 { margin:0; font-size:20px; letter-spacing:.5px; }
+  .updated { color:var(--muted); font-size:12px; }
+  .total { color:var(--muted); font-size:12px; margin-top:8px; }
+  main { padding:20px 26px 48px; max-width:1180px; }
+  .add-bar { display:flex; gap:10px; align-items:center; flex-wrap:wrap; background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px 16px; margin-bottom:18px; }
+  .add-bar label { color:var(--muted); font-size:13px; }
+  .add-bar input { flex:1 1 240px; max-width:360px; padding:8px 12px; border:1px solid var(--line); border-radius:6px; font:inherit; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(290px,1fr)); gap:14px; }
+  .card { background:var(--card); border:1px solid var(--line); border-left:4px solid var(--accent); border-radius:12px; padding:16px 18px; display:flex; flex-direction:column; gap:12px; }
+  .card h3 { margin:0; font-size:17px; }
+  .card .count { color:var(--muted); font-size:12px; margin-top:4px; }
+  .card .count b { color:var(--ink); }
+  .money { display:flex; gap:18px; flex-wrap:wrap; }
+  .money div { min-width:78px; }
+  .money span { display:block; color:var(--muted); font-size:12px; }
+  .money b { font-size:15px; color:var(--accent); font-weight:600; }
+  .err { color:#b91c1c; font-size:12px; }
+  .card-actions { display:flex; gap:8px; flex-wrap:wrap; margin-top:auto; }
+  .btn { border:1px solid var(--line); background:#fff; color:var(--ink); padding:7px 12px; border-radius:6px; cursor:pointer; font:inherit; }
+  .btn:hover { border-color:var(--accent); color:var(--accent); }
+  .btn.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+  .btn.primary:hover { color:#fff; opacity:.92; }
+  .btn.danger { border-color:#f3c7c7; color:#b91c1c; }
+  .btn.danger:hover { border-color:#b91c1c; }
+  .empty-home { grid-column:1 / -1; text-align:center; color:var(--muted); border:1px dashed var(--line); border-radius:12px; padding:52px 20px; background:#fbfcfe; line-height:1.9; }
+  .empty-home h2 { margin:0 0 4px; color:var(--ink); font-size:17px; }
+  footer { color:var(--muted); font-size:12px; padding:0 26px 30px; max-width:1180px; }
+  .toast { position:fixed; right:20px; bottom:20px; background:#1f2937; color:#fff; padding:10px 14px; border-radius:8px; font-size:13px; z-index:99; box-shadow:0 4px 12px rgba(0,0,0,.2); max-width:70vw; }
+  @media (max-width: 640px) { header { padding:16px; } main { padding:16px; } }
+</style>
+</head>
+<body>
+<header>
+  <div class="title-row"><span class="brand">ReLesson</span><h1>老师管理</h1><span class="updated">数据更新：__GENERATED_AT__</span></div>
+  <div class="total" id="home-total"></div>
+</header>
+<main>
+  <div class="add-bar">
+    <label for="teacher-name">添加老师</label>
+    <input id="teacher-name" placeholder="老师名字，例如：张三" maxlength="24" autocomplete="off">
+    <button class="btn primary" id="add-teacher">添加老师</button>
+  </div>
+  <div class="grid" id="teacher-list"></div>
+</main>
+<footer>
+  每位老师的课时、报销、课时费规则和导出 Excel 都单独保存。删除老师会把数据移到数据目录下的 trash/（可以手动找回）。
+</footer>
+<div class="toast" id="toast" style="display:none"></div>
+<script type="application/json" id="home-data">__DATA_JSON__</script>
+<script>
+/* HOME-BEGIN */
+const DATA = JSON.parse(document.getElementById('home-data').textContent);
+const WEEKDAYS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+
+function esc(value) {
+  return String(value == null ? '' : value).replace(/[&<>"']/g, function (c) {
+    return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+  });
+}
+function money(value) {
+  const n = Number(value || 0);
+  return '¥' + n.toLocaleString('zh-CN', { maximumFractionDigits: 2 });
+}
+function hoursText(minutes) {
+  const total = Number(minutes || 0);
+  return total % 60 === 0 ? String(total / 60) : (total / 60).toFixed(2).replace(/0+$/, '').replace(/\.$/, '');
+}
+function dayText(iso) {
+  if (!iso) return '还没有记录';
+  const p = String(iso).split('-').map(Number);
+  if (p.length !== 3 || !p[0]) return esc(iso);
+  return p[0] + '年' + p[1] + '月' + p[2] + '日（' + WEEKDAYS[new Date(p[0], p[1] - 1, p[2]).getDay()] + '）';
+}
+function teacherLink(id) {
+  const token = DATA.token ? '?token=' + encodeURIComponent(DATA.token) : '';
+  return '/t/' + encodeURIComponent(id) + '/' + token;
+}
+function cardHtml(t) {
+  const color = t.color || '#2f5597';
+  const id = esc(t.id);
+  const name = esc(t.name);
+  const error = t.error ? '<div class="err">' + esc(t.error) + '</div>' : '';
+  const missing = t.dir_exists === false
+    ? '<div class="err">数据目录不见了，进入后会重新建一个空目录</div>' : '';
+  return '<article class="card" style="border-left-color:' + esc(color) + '" data-id="' + id + '">' +
+    '<div><h3>' + name + '</h3>' +
+    '<div class="count"><b>' + Number(t.sessions || 0) + '</b> 节课 · <b>' + Number(t.students || 0) + '</b> 人次 · <b>' + hoursText(t.minutes) + '</b> 小时</div></div>' +
+    '<div class="money">' +
+    '<div><span>课时费</span><b>' + money(t.amount) + '</b></div>' +
+    '<div><span>报销</span><b>' + money(t.expenses) + '</b></div>' +
+    '<div><span>最近上课</span><b style="font-size:13px">' + dayText(t.last_date) + '</b></div>' +
+    '</div>' +
+    error +
+    missing +
+    '<div class="card-actions">' +
+    '<button class="btn primary" data-action="enter" data-id="' + id + '">进入</button>' +
+    '<button class="btn" data-action="rename" data-id="' + id + '" data-name="' + name + '">改名</button>' +
+    '<button class="btn danger" data-action="delete" data-id="' + id + '" data-name="' + name + '" data-sessions="' + Number(t.sessions || 0) + '">删除</button>' +
+    '</div></article>';
+}
+function renderSummary(list) {
+  const box = document.getElementById('home-total');
+  if (!box) return;
+  if (!list || !list.length) { box.textContent = '还没有老师'; return; }
+  let sessions = 0, minutes = 0, amount = 0, expenses = 0;
+  list.forEach(function (t) {
+    sessions += Number(t.sessions || 0);
+    minutes += Number(t.minutes || 0);
+    amount += Number(t.amount || 0);
+    expenses += Number(t.expenses || 0);
+  });
+  box.textContent = list.length + ' 位老师 · 共 ' + sessions + ' 节 · ' + hoursText(minutes) + ' 小时 · 课时费 ' + money(amount) + ' · 报销 ' + money(expenses);
+}
+function renderHome(list) {
+  const box = document.getElementById('teacher-list');
+  if (!box) return;
+  if (!list || !list.length) {
+    box.innerHTML = '<div class="empty-home"><h2>还没有老师</h2>' +
+      '<p>在上面填一个名字，点「添加老师」就能开始记课时。</p></div>';
+  } else {
+    box.innerHTML = list.map(cardHtml).join('');
+  }
+  renderSummary(list);
+}
+function showToast(text) {
+  const toast = document.getElementById('toast');
+  if (!toast) return;
+  toast.textContent = text;
+  toast.style.display = 'block';
+  clearTimeout(showToast.timer);
+  showToast.timer = setTimeout(function () { toast.style.display = 'none'; }, 3200);
+}
+function apiUrl() {
+  return '/api/teachers' + (DATA.token ? '?token=' + encodeURIComponent(DATA.token) : '');
+}
+function postTeachers(action, payload, onOk) {
+  const body = Object.assign({ action: action }, payload || {});
+  return fetch(apiUrl(), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body)
+  }).then(function (response) {
+    return response.json().then(function (data) { return { status: response.status, data: data }; });
+  }).then(function (result) {
+    if (!result.data || !result.data.ok) {
+      showToast('操作失败：' + ((result.data && result.data.error) || ('HTTP ' + result.status)));
+      return null;
+    }
+    if (onOk) onOk(result.data);
+    return result.data;
+  }).catch(function () {
+    showToast('操作失败：请通过本地服务打开本页（双击启动课时表.cmd）');
+    return null;
+  });
+}
+function enterTeacher(id) {
+  location.href = teacherLink(id);
+}
+function addTeacher() {
+  const input = document.getElementById('teacher-name');
+  const name = String((input && input.value) || '').trim();
+  if (!name) { showToast('先填一个老师名字'); return; }
+  return postTeachers('create', { name: name }, function (data) {
+    if (input) input.value = '';
+    renderHome(data.teachers || []);
+    showToast('已添加「' + ((data.teacher && data.teacher.name) || name) + '」');
+  });
+}
+function renameTeacher(id, oldName) {
+  const next = window.prompt('新的名字', oldName || '');
+  if (next == null) return;
+  const name = String(next).trim();
+  if (!name || name === oldName) return;
+  return postTeachers('rename', { id: id, name: name }, function (data) {
+    renderHome(data.teachers || []);
+    showToast('已改名');
+  });
+}
+function deleteTeacher(id, name, sessions) {
+  const extra = Number(sessions || 0) ? ('这位老师有 ' + Number(sessions) + ' 节课，') : '';
+  const tip = '删除「' + name + '」？\n\n' + extra + '数据会移到数据目录的 trash/ 里（可以手动找回），名单里不再显示。';
+  if (!window.confirm(tip)) return;
+  return postTeachers('delete', { id: id, confirm: true }, function (data) {
+    renderHome(data.teachers || []);
+    showToast('已删除「' + name + '」');
+  });
+}
+function handleCardAction(event) {
+  let node = event && event.target;
+  while (node && node.getAttribute && !node.getAttribute('data-action')) node = node.parentNode;
+  if (!node || !node.getAttribute) return;
+  const action = node.getAttribute('data-action');
+  const id = node.getAttribute('data-id');
+  if (action === 'enter') enterTeacher(id);
+  else if (action === 'rename') renameTeacher(id, node.getAttribute('data-name') || '');
+  else if (action === 'delete') deleteTeacher(id, node.getAttribute('data-name') || '', node.getAttribute('data-sessions'));
+}
+/* HOME-END */
+
+renderHome(DATA.teachers || []);
+(function bindHomeEvents() {
+  const list = document.getElementById('teacher-list');
+  if (list && list.addEventListener) list.addEventListener('click', handleCardAction);
+  const add = document.getElementById('add-teacher');
+  if (add) add.addEventListener('click', function () { addTeacher(); });
+  const name = document.getElementById('teacher-name');
+  if (name && name.addEventListener) name.addEventListener('keydown', function (event) {
+    if (event.key === 'Enter') addTeacher();
+  });
+})();
+</script>
+</body>
+</html>
+"""
+
+
+# --------------------------------------------------------------------------
 # 总览页生成
 # --------------------------------------------------------------------------
 def _gallery_records(db: dict) -> list[dict]:
@@ -4138,6 +4697,7 @@ def build_gallery_html(
     gallery_dir,
     pricing: dict | None = None,
     expenses_db: dict | None = None,
+    teacher: dict | None = None,
 ) -> str:
     export_dir = Path(export_dir)
     gallery_dir = Path(gallery_dir)
@@ -4145,6 +4705,13 @@ def build_gallery_html(
     records = _gallery_records(db)
     master = master_export_path(export_dir)
     expense_master = expense_export_path(export_dir)
+    teacher_info = None
+    if teacher:
+        teacher_info = {
+            "id": str(teacher.get("id") or ""),
+            "name": str(teacher.get("name") or ""),
+            "color": str(teacher.get("color") or ""),
+        }
     payload = {
         "records": records,
         "pricing": pricing,
@@ -4159,6 +4726,9 @@ def build_gallery_html(
         "columns": load_ui_state(export_dir.parent / "data").get("columns", {}),
         "generatedAt": datetime.now().strftime("%Y-%m-%d %H:%M"),
         "token": "__RELESSON_TOKEN__",
+        "teacher": teacher_info,
+        "apiPrefix": f"/t/{teacher_info['id']}" if teacher_info and teacher_info["id"] else "",
+        "homeLink": "/",
     }
     data_json = json.dumps(payload, ensure_ascii=False).replace("<", "\\u003c")
     build_id = hashlib.sha1(GALLERY_TEMPLATE.encode("utf-8")).hexdigest()[:6]
@@ -4176,6 +4746,7 @@ def write_gallery(
     gallery_file=None,
     pricing: dict | None = None,
     expenses_db: dict | None = None,
+    teacher: dict | None = None,
 ) -> Path:
     gallery_file = Path(gallery_file) if gallery_file else GALLERY_FILE
     gallery_file.parent.mkdir(parents=True, exist_ok=True)
@@ -4186,7 +4757,7 @@ def write_gallery(
                 expenses_db = load_expenses(candidate.parent)
             except LessonError:
                 expenses_db = None
-    html = build_gallery_html(db, export_dir, gallery_file.parent, pricing, expenses_db)
+    html = build_gallery_html(db, export_dir, gallery_file.parent, pricing, expenses_db, teacher)
     gallery_file.write_text(html, encoding="utf-8")
     return gallery_file
 
@@ -4209,6 +4780,7 @@ def refresh_exports(
     pricing: dict | None = None,
     expenses_db: dict | None = None,
     skip_master: bool = False,
+    teacher: dict | None = None,
 ) -> dict:
     export_dir = Path(export_dir)
     export_dir.mkdir(parents=True, exist_ok=True)
@@ -4257,11 +4829,45 @@ def refresh_exports(
         )
     try:
         result["gallery"] = str(
-            write_gallery(db, export_dir, gallery_file, pricing, expenses_db=expenses_db)
+            write_gallery(
+                db, export_dir, gallery_file, pricing,
+                expenses_db=expenses_db, teacher=teacher,
+            )
         )
     except OSError as exc:
         result["warnings"].append(f"总览页没更新：{exc.strerror or exc}")
     return result
+
+
+def roster_payload(root, roster, defaults) -> dict:
+    """老师名单 + 每人统计 + 合计，主页和 /api/teachers 共用。"""
+    teachers = roster_stats(root, roster, defaults)
+    return {
+        "teachers": teachers,
+        "current": roster.get("current"),
+        "total": {
+            "teachers": len(teachers),
+            "sessions": sum(int(item.get("sessions") or 0) for item in teachers),
+            "minutes": sum(int(item.get("minutes") or 0) for item in teachers),
+            "amount": round(sum(float(item.get("amount") or 0) for item in teachers), 2),
+            "expenses": round(sum(float(item.get("expenses") or 0) for item in teachers), 2),
+        },
+    }
+
+
+def build_home_html(root, roster, defaults, token_value: str = "__RELESSON_TOKEN__") -> str:
+    payload = roster_payload(root, roster, defaults)
+    payload.update(
+        {
+            "generatedAt": datetime.now().strftime("%Y-%m-%d %H:%M"),
+            "token": token_value,
+            "homeLink": "/",
+        }
+    )
+    data_json = json.dumps(payload, ensure_ascii=False).replace("<", "\\u003c")
+    return HOME_TEMPLATE.replace("__DATA_JSON__", data_json).replace(
+        "__GENERATED_AT__", payload["generatedAt"]
+    )
 
 
 # --------------------------------------------------------------------------
@@ -4356,7 +4962,8 @@ class _LessonHandler(BaseHTTPRequestHandler):
 
     def _ensure_token(self, path: str) -> bool:
         token = getattr(self, "token", None)
-        if not token or not path.startswith("/api/"):
+        # 老师页的接口在 /t/<id>/api/ 下，所以不能只看开头
+        if not token or "/api/" not in path:
             return True
         if self._client_token() == token:
             return True
@@ -4420,6 +5027,210 @@ class _LessonHandler(BaseHTTPRequestHandler):
         self._cors_headers()
         self.end_headers()
 
+    # -- 老师上下文 ------------------------------------------------------
+    def _defaults(self) -> tuple[Path, Path, Path]:
+        configured = getattr(self, "defaults", None)
+        if configured:
+            data_dir, export_dir, gallery_file = configured
+            return Path(data_dir), Path(export_dir), Path(gallery_file)
+        return Path(self.data_dir), Path(self.export_dir), Path(self.gallery_file)
+
+    def _root_dir(self) -> Path:
+        configured = getattr(self, "root", None)
+        if configured:
+            return Path(configured)
+        return Path(self.data_dir).resolve().parent
+
+    def _resolve_request(self) -> str:
+        """解析 /t/<id>/ 前缀，切好本次请求的数据目录，返回剥掉前缀后的路径。"""
+        raw = unquote(urlparse(self.path).path)
+        root = self._root_dir()
+        defaults = self._defaults()
+        self.root_path = root
+        self.teacher = None
+        self.prefix = ""
+        parts = [part for part in raw.split("/") if part]
+        if len(parts) >= 2 and parts[0] == "t":
+            try:
+                roster = load_roster(root)
+            except LessonError:
+                roster = empty_roster()
+            teacher = next(
+                (item for item in roster.get("teachers", []) if item["id"] == parts[1]),
+                None,
+            )
+            if teacher is not None:
+                self.teacher = teacher
+                self.prefix = f"/t/{teacher['id']}"
+                data_dir, export_dir, gallery_file = teacher_paths(root, teacher, defaults)
+                self.data_dir = Path(data_dir)
+                self.export_dir = Path(export_dir)
+                self.gallery_file = Path(gallery_file)
+                return "/" + "/".join(parts[2:])
+            self.data_dir, self.export_dir, self.gallery_file = (Path(item) for item in defaults)
+            return "/" + "/".join(parts[1:])
+        try:
+            roster = ensure_legacy_teacher(root, defaults)
+            teacher = current_teacher(roster)
+        except LessonError:
+            teacher = None
+        self.teacher = teacher
+        if teacher is None:
+            data_dir, export_dir, gallery_file = defaults
+        else:
+            data_dir, export_dir, gallery_file = teacher_paths(root, teacher, defaults)
+        self.data_dir = Path(data_dir)
+        self.export_dir = Path(export_dir)
+        self.gallery_file = Path(gallery_file)
+        return raw
+
+    def _page_allowed(self) -> bool:
+        token = getattr(self, "token", None)
+        if not token or self._client_token() == token:
+            return True
+        self._send_json(401, {"ok": False, "error": "请从桌面应用打开（缺少访问令牌）"})
+        return False
+
+    def _token_query(self) -> str:
+        token = getattr(self, "token", None)
+        return "?token=" + quote(token) if token else ""
+
+    def _redirect(self, location: str) -> None:
+        self.send_response(302)
+        self.send_header("Location", location)
+        self.send_header("Content-Length", "0")
+        self._cors_headers()
+        self.end_headers()
+
+    def _send_html(self, text: str, status: int = 200) -> None:
+        data = str(text).encode("utf-8")
+        token_value = (getattr(self, "token", None) or "").encode("utf-8")
+        if b"__RELESSON_TOKEN__" in data:
+            data = data.replace(b"__RELESSON_TOKEN__", token_value)
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store, must-revalidate")
+        token = getattr(self, "token", None)
+        if token:
+            self.send_header("Set-Cookie", f"relesson_token={token}; Path=/; HttpOnly; SameSite=Strict")
+        self._cors_headers()
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _send_teacher_missing(self) -> None:
+        token = getattr(self, "token", None)
+        home = "/" + (f"?token={quote(token)}" if token else "")
+        self._send_html(
+            '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
+            "<title>老师不存在</title></head>"
+            '<body style="font-family:sans-serif;padding:48px;line-height:2">'
+            "<h2>这位老师不存在或已被删除</h2>"
+            f'<p><a href="{home}">← 返回老师列表</a></p>'
+            "</body></html>",
+            status=404,
+        )
+
+    def _send_teacher_page(self) -> None:
+        teacher = self.teacher
+        if teacher is None:
+            self._send_teacher_missing()
+            return
+        try:
+            db = load_db(self.data_dir)
+            pricing = load_pricing(self.data_dir)
+            expenses_db = load_expenses(self.data_dir)
+            write_gallery(
+                db,
+                self.export_dir,
+                self.gallery_file,
+                pricing,
+                expenses_db=expenses_db,
+                teacher=teacher,
+            )
+        except LessonError as exc:
+            if not Path(self.gallery_file).is_file():
+                self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+        except OSError as exc:
+            if not Path(self.gallery_file).is_file():
+                self._send_json(500, {"ok": False, "error": f"页面生成失败：{exc.strerror or exc}"})
+                return
+        try:
+            roster = load_roster(self.root_path)
+            if roster.get("current") != teacher["id"]:
+                roster["current"] = teacher["id"]
+                save_roster(self.root_path, roster)
+        except (LessonError, OSError):
+            pass
+        self._send_page()
+
+    def _teachers_post(self) -> None:
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        if length <= 0 or length > 65536:
+            self._send_json(400, {"ok": False, "error": "请求数据为空或过大"})
+            return
+        try:
+            payload = json.loads(self.rfile.read(length).decode("utf-8-sig"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            self._send_json(400, {"ok": False, "error": "数据不是合法 JSON"})
+            return
+        if not isinstance(payload, dict):
+            self._send_json(400, {"ok": False, "error": "数据格式不对"})
+            return
+        action = str(payload.get("action") or "").strip()
+        root = self.root_path
+        defaults = self._defaults()
+        try:
+            roster = load_roster(root)
+            ref = str(payload.get("id") or payload.get("teacher") or "").strip()
+            created = None
+            if action == "create":
+                created = add_teacher(
+                    root,
+                    str(payload.get("name") or ""),
+                    template_teacher=current_teacher(roster),
+                    defaults=defaults,
+                )
+            elif action == "rename":
+                created = rename_teacher(root, ref, str(payload.get("name") or ""))
+            elif action == "select":
+                created = select_teacher(root, ref)
+            elif action == "delete":
+                teacher = find_teacher(roster, ref)
+                if teacher is None:
+                    raise NotFoundError(f"找不到老师：{ref}")
+                if not bool(payload.get("confirm")):
+                    stats = teacher_stats(root, teacher, defaults)
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "preview": True,
+                            "teacher": teacher,
+                            "sessions": stats["sessions"],
+                            "expense_count": stats["expense_count"],
+                        },
+                    )
+                    return
+                delete_teacher(root, teacher["id"], defaults)
+            else:
+                self._send_json(400, {"ok": False, "error": f"不支持的操作：{action or '（空）'}"})
+                return
+            roster = load_roster(root)
+            result = roster_payload(root, roster, defaults)
+            result.update({"ok": True, "action": action})
+            if created:
+                result["teacher"] = created
+            self._send_json(200, result)
+        except LessonError as exc:
+            self._send_json(400, {"ok": False, "error": str(exc)})
+        except OSError as exc:
+            self._send_json(500, {"ok": False, "error": f"保存失败：{exc.strerror or exc}"})
+
     def _tool_post(self) -> None:
         try:
             length = int(self.headers.get("Content-Length") or 0)
@@ -4438,7 +5249,15 @@ class _LessonHandler(BaseHTTPRequestHandler):
         if not isinstance(arguments, dict):
             arguments = {}
         try:
-            result = run_tool(name, arguments, self.data_dir, self.export_dir, self.gallery_file)
+            result = run_tool(
+                name,
+                arguments,
+                self.data_dir,
+                self.export_dir,
+                self.gallery_file,
+                root=self.root_path,
+                teacher=self.teacher,
+            )
         except (LessonError, ValidationError) as exc:
             self._send_json(400, {"ok": False, "error": str(exc)})
             return
@@ -4908,18 +5727,38 @@ class _LessonHandler(BaseHTTPRequestHandler):
 
     # -- routes ----------------------------------------------------------
     def do_GET(self):  # noqa: N802
-        path = unquote(urlparse(self.path).path)
-        if not self._ensure_token(path):
+        raw_path = unquote(urlparse(self.path).path)
+        if not self._ensure_token(raw_path):
             return
         try:
-            if path in ("/", "/index.html", "/课时表总览.html"):
-                token = getattr(self, "token", None)
-                if token and self._client_token() != token:
-                    self._send_json(401, {"ok": False, "error": "请从桌面应用打开（缺少访问令牌）"})
+            path = self._resolve_request()
+            if raw_path in ("/", "/index.html", "/课时表总览.html"):
+                if raw_path == "/课时表总览.html":
+                    self._redirect("/" + self._token_query())
                     return
-                self._send_page()
-            elif path == "/api/ping":
+                if not self._page_allowed():
+                    return
+                root = self._root_dir()
+                self._send_html(build_home_html(root, load_roster(root), self._defaults()))
+                return
+            if self.teacher is None and raw_path.startswith("/t/"):
+                self._send_teacher_missing()
+                return
+            if self.prefix and path == "/":
+                if not raw_path.endswith("/"):
+                    self._redirect(self.prefix + "/" + self._token_query())
+                    return
+                if not self._page_allowed():
+                    return
+                self._send_teacher_page()
+                return
+            if path == "/api/ping":
                 self._send_json(200, {"ok": True})
+            elif path == "/api/teachers":
+                root = self._root_dir()
+                payload = roster_payload(root, load_roster(root), self._defaults())
+                payload["ok"] = True
+                self._send_json(200, payload)
             elif path == "/api/export-range":
                 self._export_range()
             elif path == "/api/expenses":
@@ -4948,12 +5787,35 @@ class _LessonHandler(BaseHTTPRequestHandler):
                 self.end_headers()
             else:
                 self._send_json(404, {"ok": False, "error": "页面不存在"})
+        except LessonError as exc:
+            if "/api/" in raw_path:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+            else:
+                self._send_html(
+                    '<!doctype html><meta charset="utf-8"><title>读取失败</title>'
+                    '<body style="font-family:sans-serif;padding:40px;line-height:2">'
+                    "<h2>读取失败</h2><p>"
+                    + html_escape(str(exc))
+                    + "</p><p>数据文件没有改动，修好后刷新本页。</p></body>",
+                    status=500,
+                )
         except (OSError, ValueError) as exc:
             self._send_json(500, {"ok": False, "error": f"读取失败：{exc}"})
 
     def do_POST(self):  # noqa: N802
-        path = unquote(urlparse(self.path).path)
-        if not self._ensure_token(path):
+        raw_path = unquote(urlparse(self.path).path)
+        if not self._ensure_token(raw_path):
+            return
+        try:
+            path = self._resolve_request()
+        except LessonError as exc:
+            self._send_json(400, {"ok": False, "error": str(exc)})
+            return
+        if self.teacher is None and raw_path.startswith("/t/"):
+            self._send_json(404, {"ok": False, "error": "这位老师不存在或已被删除"})
+            return
+        if path == "/api/teachers":
+            self._teachers_post()
             return
         if path == "/api/tool":
             self._tool_post()
@@ -4987,7 +5849,10 @@ class _LessonHandler(BaseHTTPRequestHandler):
             pricing = normalize_pricing(payload)
             save_pricing(pricing, self.data_dir)
             db = load_db(self.data_dir)
-            exports = refresh_exports(db, all_days(db), self.export_dir, self.gallery_file, pricing)
+            exports = refresh_exports(
+                db, all_days(db), self.export_dir, self.gallery_file, pricing,
+                teacher=self.teacher,
+            )
         except LessonError as exc:
             self._send_json(400, {"ok": False, "error": str(exc)})
             return
@@ -5004,14 +5869,20 @@ class _LessonHandler(BaseHTTPRequestHandler):
         )
 
 
-def _make_server(data_dir, export_dir, gallery_file, port: int, token: str | None = None):
+def _make_server(data_dir, export_dir, gallery_file, port: int, token: str | None = None, root=None):
+    data_path = Path(data_dir)
+    export_path = Path(export_dir)
+    gallery_path = Path(gallery_file)
+    root_path = Path(root).resolve() if root else data_path.resolve().parent
     handler = type(
         "LessonHandler",
         (_LessonHandler,),
         {
-            "data_dir": Path(data_dir),
-            "export_dir": Path(export_dir),
-            "gallery_file": Path(gallery_file),
+            "data_dir": data_path,
+            "export_dir": export_path,
+            "gallery_file": gallery_path,
+            "defaults": (data_path, export_path, gallery_path),
+            "root": root_path,
             "token": token or None,
         },
     )
@@ -5038,15 +5909,134 @@ TOOL_NAMES = (
     "get_pricing",
     "set_pricing",
     "expense_summary",
+    "list_teachers",
+    "add_teacher",
+    "rename_teacher",
+    "delete_teacher",
+    "select_teacher",
 )
 
+TEACHER_TOOL_NAMES = {
+    "list_teachers",
+    "add_teacher",
+    "rename_teacher",
+    "delete_teacher",
+    "select_teacher",
+}
 
-def run_tool(name: str, arguments: dict, data_dir, export_dir, gallery_file=None) -> dict:
+
+def _run_teacher_tool(name: str, args: dict, root: Path, roster: dict, defaults) -> dict:
+    if name == "list_teachers":
+        payload = roster_payload(root, roster, defaults)
+        payload["ok"] = True
+        payload["message"] = (
+            "当前老师：" + (current_teacher(roster) or {}).get("name", "（还没有老师）")
+            if roster.get("teachers") else "还没有老师，可以直接说「新建一个老师张三」"
+        )
+        return payload
+
+    if name == "add_teacher":
+        created = add_teacher(
+            root,
+            str(args.get("name") or args.get("teacher") or ""),
+            template_teacher=current_teacher(roster),
+            defaults=defaults,
+        )
+        teachers = roster_payload(root, load_roster(root), defaults)["teachers"]
+        return {
+            "ok": True,
+            "teacher": created,
+            "teachers": teachers,
+            "message": f"已创建老师「{created['name']}」，之后的课时会记到这位老师名下",
+        }
+
+    if name == "rename_teacher":
+        teacher = rename_teacher(
+            root,
+            str(args.get("teacher") or args.get("id") or ""),
+            str(args.get("name") or ""),
+        )
+        return {"ok": True, "teacher": teacher, "message": f"已改名为「{teacher['name']}」"}
+
+    if name == "select_teacher":
+        teacher = select_teacher(root, str(args.get("teacher") or args.get("id") or ""))
+        return {
+            "ok": True,
+            "teacher": teacher,
+            "message": f"已切到「{teacher['name']}」，之后的课时和报销都会记到这位老师名下",
+        }
+
+    if name == "delete_teacher":
+        ref = str(args.get("teacher") or args.get("id") or "").strip()
+        teacher = find_teacher(roster, ref)
+        if teacher is None:
+            raise NotFoundError(f"找不到老师：{ref}")
+        stats = teacher_stats(root, teacher, defaults)
+        if not bool(args.get("confirm")):
+            return {
+                "ok": True,
+                "preview": True,
+                "teacher": teacher,
+                "sessions": stats["sessions"],
+                "amount": stats["amount"],
+                "expense_count": stats["expense_count"],
+                "message": (
+                    f"会删除「{teacher['name']}」：{stats['sessions']} 节课 · "
+                    f"{stats['expense_count']} 条报销；数据会移到 trash/，确认请带 confirm"
+                ),
+            }
+        result = delete_teacher(root, teacher["id"], defaults)
+        return {
+            "ok": True,
+            "deleted": teacher,
+            "trash": result["trash"],
+            "current": result["current"],
+            "message": f"已删除「{teacher['name']}」，数据在回收站：{result['trash']}",
+        }
+
+    raise ValidationError(f"未知老师工具：{name}")
+
+
+def run_tool(
+    name: str,
+    arguments: dict,
+    data_dir,
+    export_dir,
+    gallery_file=None,
+    root=None,
+    teacher=None,
+) -> dict:
     """桌面端对话用的工具入口：参数与返回值都是 JSON。"""
     args = dict(arguments or {})
-    data_dir = Path(data_dir)
-    export_dir = Path(export_dir)
-    gallery_file = Path(gallery_file) if gallery_file else GALLERY_FILE
+    root_path = Path(root).resolve() if root else Path(data_dir).resolve().parent
+    defaults = (
+        Path(data_dir),
+        Path(export_dir),
+        Path(gallery_file) if gallery_file else GALLERY_FILE,
+    )
+    try:
+        roster = load_roster(root_path)
+    except LessonError:
+        roster = empty_roster()
+
+    if name in TEACHER_TOOL_NAMES:
+        return _run_teacher_tool(name, args, root_path, roster, defaults)
+
+    # 普通工具默认作用于「当前老师」；对话里说了「给张三记一节课」就现切过去
+    ref = str(args.pop("teacher", "") or "").strip()
+    if ref:
+        target = find_teacher(roster, ref)
+        if target is None:
+            names = "、".join(item["name"] for item in roster.get("teachers", [])) or "（还没有老师）"
+            raise NotFoundError(f"找不到老师：{ref}；可用：{names}")
+        teacher = target
+    if teacher is None:
+        teacher = current_teacher(roster)
+    if teacher is None and (root_path / ROSTER_FILE).exists():
+        raise ValidationError("还没有老师：请先在老师主页「添加老师」，再记课时或报销")
+    data_dir, export_dir, gallery_file = (
+        Path(item) for item in teacher_paths(root_path, teacher, defaults)
+    )
     pricing = load_pricing(data_dir)
 
     if name == "add_lesson_text":
@@ -5056,7 +6046,7 @@ def run_tool(name: str, arguments: dict, data_dir, export_dir, gallery_file=None
         )
         save_db(db, data_dir)
         days = sorted({date.fromisoformat(str(rec["date"])) for rec in records})
-        refresh_exports(db, days, export_dir, gallery_file, pricing)
+        refresh_exports(db, days, export_dir, gallery_file, pricing, teacher=teacher)
         return {
             "ok": True,
             "records": records,
@@ -5073,7 +6063,7 @@ def run_tool(name: str, arguments: dict, data_dir, export_dir, gallery_file=None
         db = load_db(data_dir)
         refresh_exports(
             db, [], export_dir, gallery_file, pricing,
-            expenses_db=data, skip_master=True,
+            expenses_db=data, skip_master=True, teacher=teacher,
         )
         return {
             "ok": True,
@@ -5112,7 +6102,7 @@ def run_tool(name: str, arguments: dict, data_dir, export_dir, gallery_file=None
         removed = delete_lessons(db, matched)
         save_db(db, data_dir)
         days = sorted({date.fromisoformat(str(rec["date"])) for rec in removed})
-        refresh_exports(db, days, export_dir, gallery_file, pricing)
+        refresh_exports(db, days, export_dir, gallery_file, pricing, teacher=teacher)
         return {"ok": True, "deleted": removed, "count": len(removed)}
 
     if name == "get_pricing":
@@ -5142,9 +6132,35 @@ def run_tool(name: str, arguments: dict, data_dir, export_dir, gallery_file=None
     raise ValidationError(f"未知工具：{name}")
 
 
-def resolve_dirs(args) -> tuple[Path, Path]:
+def resolve_workspace(args):
+    """按 --teacher / 当前老师解析出 (root, teacher, data_dir, export_dir, gallery_file)。"""
     data_dir = Path(args.data_dir) if getattr(args, "data_dir", None) else DATA_DIR
     export_dir = Path(args.export_dir) if getattr(args, "export_dir", None) else EXPORT_DIR
+    custom_gallery = getattr(args, "gallery_file", None)
+    gallery = Path(custom_gallery) if custom_gallery else GALLERY_FILE
+    root = data_dir.resolve().parent
+    defaults = (data_dir, export_dir, gallery)
+    ensure_legacy_teacher(root, defaults)
+    roster = load_roster(root)
+    ref = getattr(args, "teacher", None)
+    teacher = find_teacher(roster, ref) if ref else current_teacher(roster)
+    if ref and teacher is None:
+        names = "、".join(item["name"] for item in roster.get("teachers", [])) or "（还没有老师）"
+        raise NotFoundError(f"找不到老师：{ref}；可用：{names}")
+    if teacher is None:
+        return root, None, data_dir, export_dir, gallery
+    resolved_data, resolved_export, resolved_gallery = teacher_paths(root, teacher, defaults)
+    return root, teacher, resolved_data, resolved_export, resolved_gallery
+
+
+def resolve_dirs(args) -> tuple[Path, Path]:
+    """兼容旧调用：顺便把全局 GALLERY_FILE 指向当前老师的总览页。"""
+    global GALLERY_FILE
+    _root, teacher, data_dir, export_dir, gallery = resolve_workspace(args)
+    if teacher is not None:
+        GALLERY_FILE = Path(gallery)
+    elif getattr(args, "gallery_file", None):
+        GALLERY_FILE = Path(getattr(args, "gallery_file"))
     return data_dir, export_dir
 
 
@@ -5179,6 +6195,7 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--data-dir", default=None, help="数据目录（默认 lesson-tracker/data）")
         sp.add_argument("--export-dir", default=None, help="导出目录（默认 lesson-tracker/exports）")
         sp.add_argument("--gallery-file", default=None, help="总览页输出路径（默认工作区根目录）")
+        sp.add_argument("--teacher", default=None, help="老师（id 或名字）；不写就用当前老师")
 
     add = sub.add_parser("add", help="新增一条课时记录")
     common(add)
@@ -5276,6 +6293,24 @@ def build_parser() -> argparse.ArgumentParser:
 
     check = sub.add_parser("check", help="检查数据与规则完整性")
     common(check)
+
+    teacher = sub.add_parser("teacher", help="老师管理：查看 / 新增 / 改名 / 删除 / 切换")
+    teacher.add_argument("action", nargs="?", default="list",
+                         choices=("list", "add", "rename", "remove", "use", "show"),
+                         help="list=查看（默认），add=新增，rename=改名，remove=删除，use=切换当前老师")
+    teacher.add_argument("name", nargs="?", default=None, help="add 时是新名字；rename/remove/use 时是老师 id 或名字")
+    teacher.add_argument("new_name", nargs="?", default=None, help="rename 用的新名字")
+    teacher.add_argument("--yes", action="store_true", help="remove 时真正执行（否则只预览）")
+    teacher.add_argument("--data-dir", default=None, help="数据目录（默认 lesson-tracker/data）")
+    teacher.add_argument("--export-dir", default=None, help="导出目录（默认 lesson-tracker/exports）")
+    teacher.add_argument("--gallery-file", default=None, help="总览页输出路径（默认工作区根目录）")
+    teacher.add_argument("--format", choices=("text", "json"), default="text")
+
+    home = sub.add_parser("home", help="生成可离线打开的老师主页 HTML")
+    home.add_argument("--out", required=True, help="输出 HTML 路径")
+    home.add_argument("--data-dir", default=None, help="数据目录（默认 lesson-tracker/data）")
+    home.add_argument("--export-dir", default=None, help="导出目录（默认 lesson-tracker/exports）")
+    home.add_argument("--gallery-file", default=None, help="总览页输出路径（默认工作区根目录）")
 
     sub.add_parser("selftest", help="运行内置自检")
 
@@ -5819,17 +6854,23 @@ def cmd_expense(args) -> int:
 
 
 def cmd_serve(args) -> int:
-    data_dir, export_dir = resolve_dirs(args)
+    root, teacher, data_dir, export_dir, gallery = resolve_workspace(args)
     db = load_db(data_dir)
     pricing = load_pricing(data_dir)
-    refresh_exports(db, all_days(db), export_dir, pricing=pricing)
+    refresh_exports(db, all_days(db), export_dir, gallery, pricing, teacher=teacher)
     token = getattr(args, "token", None) or None
-    server, port = _make_server(data_dir, export_dir, GALLERY_FILE, int(args.port), token=token)
+    server, port = _make_server(
+        data_dir, export_dir, gallery, int(args.port), token=token, root=root
+    )
     url = f"http://127.0.0.1:{port}/"
     if getattr(args, "print_ready", False):
         print(json.dumps({"ready": True, "port": port, "token": token or ""}, ensure_ascii=False), flush=True)
-    print(f"课时表总览已启动：{url}")
-    print("在这个页面里可以编辑课时费规则；关闭本窗口即停止服务。", flush=True)
+    teacher_name = (teacher or {}).get("name")
+    print(f"ReLesson 已启动：{url}")
+    print(
+        f"主页列出所有老师；当前老师：{teacher_name or '（还没有老师）'}。关闭本窗口即停止服务。",
+        flush=True,
+    )
     if getattr(args, "open", False):
         try:
             webbrowser.open(url)
@@ -5844,14 +6885,127 @@ def cmd_serve(args) -> int:
     return 0
 
 
+def _teacher_root(args) -> tuple[Path, Path, Path, Path, tuple]:
+    """teacher / home 命令共用：数据根目录、三个默认路径。"""
+    data_dir = Path(args.data_dir) if getattr(args, "data_dir", None) else DATA_DIR
+    export_dir = Path(args.export_dir) if getattr(args, "export_dir", None) else EXPORT_DIR
+    gallery = Path(args.gallery_file) if getattr(args, "gallery_file", None) else GALLERY_FILE
+    root = data_dir.resolve().parent
+    return root, data_dir, export_dir, gallery, (data_dir, export_dir, gallery)
+
+
+def cmd_teacher(args) -> int:
+    root, _data_dir, _export_dir, _gallery, defaults = _teacher_root(args)
+    ensure_legacy_teacher(root, defaults)
+    roster = load_roster(root)
+    action = args.action
+    payload: dict = {"ok": True}
+    if action == "add":
+        name = args.name or args.new_name
+        if not name:
+            raise ValidationError("用法：lesson.py teacher add <名字>")
+        created = add_teacher(root, name, template_teacher=current_teacher(roster), defaults=defaults)
+        payload.update({"teacher": created, "message": f"已添加「{created['name']}」（id {created['id']}）"})
+    elif action == "rename":
+        if not args.name or not args.new_name:
+            raise ValidationError("用法：lesson.py teacher rename <id|名字> <新名字>")
+        created = rename_teacher(root, args.name, args.new_name)
+        payload.update({"teacher": created, "message": f"已改名为「{created['name']}」"})
+    elif action == "remove":
+        if not args.name:
+            raise ValidationError("用法：lesson.py teacher remove <id|名字> [--yes]")
+        teacher = find_teacher(roster, args.name)
+        if teacher is None:
+            raise NotFoundError(f"找不到老师：{args.name}")
+        stats = teacher_stats(root, teacher, defaults)
+        if not args.yes:
+            payload.update(
+                {
+                    "preview": True,
+                    "teacher": teacher,
+                    "sessions": stats["sessions"],
+                    "expense_count": stats["expense_count"],
+                    "message": (
+                        f"会删除「{teacher['name']}」：{stats['sessions']} 节课 · "
+                        f"{stats['expense_count']} 条报销；数据会移到 {TRASH_DIR}/，确认请加 --yes"
+                    ),
+                }
+            )
+        else:
+            result = delete_teacher(root, teacher["id"], defaults)
+            payload.update(
+                {
+                    "deleted": teacher,
+                    "trash": result["trash"],
+                    "current": result["current"],
+                    "message": f"已删除「{teacher['name']}」",
+                }
+            )
+    elif action == "use":
+        if not args.name:
+            raise ValidationError("用法：lesson.py teacher use <id|名字>")
+        teacher = select_teacher(root, args.name)
+        payload.update({"teacher": teacher, "message": f"当前老师：{teacher['name']}"})
+    roster = load_roster(root)
+    payload.update(
+        {
+            "root": str(root),
+            "current": roster.get("current"),
+            "teachers": roster_payload(root, roster, defaults)["teachers"],
+        }
+    )
+    if args.format == "json":
+        emit(payload)
+        return 0
+    if action in {"list", "show"}:
+        teachers = payload["teachers"]
+        if not teachers:
+            print(f"还没有老师。数据根目录：{root}")
+            return 0
+        current = roster.get("current")
+        print(f"老师（数据根目录 {root}）：")
+        for item in teachers:
+            mark = "*" if item["id"] == current else " "
+            print(
+                f" {mark} {item['id']:<4} {item['name']}  "
+                f"{item['sessions']} 节 · {item['hours']} 小时 · "
+                f"课时费 {format_money(item['amount'])} · 报销 {format_money(item['expenses'])}"
+            )
+        print("（* 是当前老师；命令加 --teacher <id|名字> 可临时切换）")
+        return 0
+    print(payload.get("message") or "完成")
+    if payload.get("trash"):
+        print(f"数据已移到：{payload['trash']}")
+    return 0
+
+
+def cmd_home(args) -> int:
+    root, _data_dir, _export_dir, _gallery, defaults = _teacher_root(args)
+    roster = ensure_legacy_teacher(root, defaults)
+    html = build_home_html(root, roster, defaults, token_value="")
+    out = Path(args.out).expanduser()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(html, encoding="utf-8")
+    emit(
+        {
+            "ok": True,
+            "out": str(out),
+            "root": str(root),
+            "teachers": [item["name"] for item in roster.get("teachers", [])],
+        }
+    )
+    return 0
+
+
 def cmd_check(args) -> int:
-    data_dir, _ = resolve_dirs(args)
+    root, teacher, data_dir, export_dir, gallery = resolve_workspace(args)
     db = load_db(data_dir)
     pricing = load_pricing(data_dir)
     issues = check_db(db) + check_pricing(db, pricing)
     emit(
         {
             "ok": not issues,
+            "teacher": teacher,
             "count": len(db["records"]),
             "pricing": pricing_summary(pricing),
             "issues": issues,
@@ -5895,6 +7049,8 @@ def main(argv=None) -> int:
             "pricing": cmd_pricing,
             "expense": cmd_expense,
             "serve": cmd_serve,
+            "teacher": cmd_teacher,
+            "home": cmd_home,
             "check": cmd_check,
             "selftest": cmd_selftest,
         }

@@ -15,7 +15,11 @@ lesson-tracker/
   selftest.py            # 自检（临时目录，不碰真实数据）
   tests/calendar_dom_test.mjs  # 总览页日历选区间的前端回归测试（node 跑，假 DOM）
   tests/expense_dom_test.mjs   # 报销页签的前端回归测试（node 跑，假 DOM）
-  data/lessons.json      # 课时记录（唯一事实来源）
+  tests/home_dom_test.mjs      # 老师主页的前端回归测试（自动用 python 生成夹具）
+  teachers.json          # 老师名单（本地数据，不入库）
+  teachers/<id>/         # 新老师的工作区：data/ + exports/ + 本老师的总览页
+  trash/                 # 删除老师后的回收站（可手动移回）
+  data/lessons.json      # 默认老师的课时记录（唯一事实来源）
   data/pricing.json      # 课时费规则（三段独立配置）
   data/expenses.json     # 报销记录（路费 / 住宿）
   data/*.bak             # 每次保存前的备份
@@ -26,7 +30,7 @@ lesson-tracker/
   examples/              # 格式示例，可删
 
 课时表总览.html          # 总览页面（工作区根目录，双击只读查看）
-启动课时表.cmd           # 双击启动可编辑规则的本地服务
+启动课时表.cmd           # 双击启动可编辑规则的本地服务（启动后先到老师主页）
 ```
 
 ## 课时费规则
@@ -129,6 +133,32 @@ lesson-tracker/
 - 总览页的日期区间筛选只作用于课时统计，报销页按月分组；
 - 改期到别的月份时，编号会跟着日期重排（`E20261103-01` 这种）。
 
+## 老师管理（多老师）
+
+启动本地服务 / 桌面应用后，**先看到的是老师主页**：列出所有老师，显示每位老师的节数、人次、小时、课时费、报销和最近上课日期。
+
+- **添加**：在主页输入名字点「添加老师」。新老师有独立的 `teachers/<id>/data`、`exports` 和自己的总览页，课时费规则复制当前老师的规则；
+- **进入**：点卡片上的「进入」→ 该老师的课时表页面（顶部有「← 老师列表」可以回来）；
+- **改名**：名字随便改，数据目录不动；
+- **删除**：整个工作区移到 `trash/<id>-<时间>/`，名单里不再显示；想恢复就把目录移回 `teachers/<id>/` 并手动加回 `teachers.json`（默认老师则是移回 `data/`、`exports/`）；
+- **选择**：最后进入的那位老师记为「当前老师」，命令行和对话默认都作用于他。
+
+历史数据**不需要迁移**：第一次启动时如果发现 `data/lessons.json`，会自动建一个「默认老师」并使用原来的 `data/`、`exports/`、`课时表总览.html`，一个文件都不会搬。名字可以改成自己的。
+
+每位老师的课时、报销、课时费规则、导出 Excel、页签记忆都完全独立；不同老师之间的数据不会互相看到。
+
+命令行：
+
+```powershell
+& $py lesson.py teacher list                    # 老师列表（* 是当前老师）
+& $py lesson.py teacher add 张三
+& $py lesson.py teacher rename 张三 张三丰
+& $py lesson.py teacher use 张三丰              # 切换当前老师
+& $py lesson.py teacher remove 张三丰 --yes     # 移到 trash/，不加 --yes 只预览
+& $py lesson.py list --teacher 张三丰 --date 2026-11-28   # 临时指定老师
+& $py lesson.py home --out 老师列表.html        # 生成可离线打开的主页
+```
+
 ## 运行环境
 
 用工作区自带的 Python（已含 openpyxl，无需安装依赖）：
@@ -184,6 +214,7 @@ $py = "$env:USERPROFILE\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\pytho
 node tests\calendar_dom_test.mjs
 node tests\expense_dom_test.mjs
 node tests\lesson_say_dom_test.mjs
+node tests\home_dom_test.mjs    # 需要 python 生成主页夹具（RE_LESSON_PYTHON 可指定）
 ```
 
 ## 规则与约定
@@ -211,6 +242,7 @@ node tests\lesson_say_dom_test.mjs
 desktop/ 是 Electron 外壳：把现有页面装进桌面窗口，并带一个对话面板（默认接 DeepSeek，OpenAI 兼容接口）。
 
 - 数据目录：Windows %APPDATA%\\ReLesson，macOS ~/Library/Application Support/ReLesson（RE_LESSON_HOME 可覆盖）
+- 启动先到**老师主页**（`/`），点进某位老师才进课时表；顶部「老师列表」按钮随时回主页，「刷新」只刷新当前页
 - 开发运行：cd desktop && npm install && npm start（用仓库里的 lesson.py 起后端，需要本机 Python 3.10+ 与 openpyxl）
 - 打包：python scripts/build-sidecar.py 生成 sidecar，再 
 pm run package:win / 

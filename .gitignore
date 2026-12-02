@@ -1,6 +1,10 @@
 # 真实数据（含学生姓名 / 金额）与导出文件不入库
 data/
 exports/
+# 老师名单、每位老师的工作区、删除后的回收站
+teachers.json
+teachers/
+trash/
 *.bak
 __pycache__/
 dist-backend/

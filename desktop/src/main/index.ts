@@ -119,7 +119,7 @@ function buildMenu(): void {
     {
       label: "视图",
       submenu: [
-        { label: "刷新页面", accelerator: "CmdOrCtrl+R", click: () => mainWindow?.webContents.reload() },
+        { label: "刷新页面", accelerator: "CmdOrCtrl+R", click: () => mainWindow?.webContents.send("app:refresh") },
         { role: "toggleDevTools", label: "开发者工具" },
         { type: "separator" },
         { role: "resetZoom", label: "实际大小" },
@@ -177,6 +177,17 @@ function createWindow(): void {
   mainWindow.webContents.on("console-message", (_event, level, message) => {
     if (level >= 2) log(`[renderer] ${message}`);
   });
+  // 记住内嵌页面当前地址：外壳是 file://，读不到 iframe 的 location，
+  // 但主进程能收到子页面导航事件；「刷新」用它原地刷新，不会跳回老师列表。
+  mainWindow.webContents.on(
+    "did-frame-navigate",
+    (_event, url, _httpCode, _httpStatus, isMainFrame) => {
+      if (isMainFrame) return;
+      if (!url.startsWith("http://127.0.0.1:")) return;
+      log(`内嵌页面导航：${url}`);
+      mainWindow?.webContents.send("frame:navigated", { url });
+    },
+  );
 
   mainWindow.loadFile(indexPath).catch((error) => {
     log(`loadFile 失败：${String(error)}`);
