@@ -44,9 +44,25 @@ dump_diagnostics() {
   cat "$LOG" 2>/dev/null || true
   echo "--- 崩溃报告 ---"
   ls -t "$HOME/Library/Logs/DiagnosticReports" 2>/dev/null | head -10 || true
-  for report in $(ls -t "$HOME"/Library/Logs/DiagnosticReports/ReLesson* 2>/dev/null | head -1); do
+  for report in $(ls -t "$HOME"/Library/Logs/DiagnosticReports/ReLesson* 2>/dev/null | head -2); do
     echo "== $report"
-    head -c 12000 "$report" || true
+    python3 - "$report" <<'PY' || head -c 4000 "$report"
+import json, sys
+raw = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+_, body = raw.split("\n", 1)
+data = json.loads(body)
+print("exception:", data.get("exception"))
+print("termination:", data.get("termination"))
+imgs = [img.get("name") or img.get("path") for img in data.get("usedImages", [])]
+for thread in data.get("threads", []):
+    if not thread.get("triggered"):
+        continue
+    print("thread:", thread.get("id"), thread.get("queue"))
+    for frame in thread.get("frames", [])[:25]:
+        index = frame.get("imageIndex")
+        name = imgs[index] if isinstance(index, int) and 0 <= index < len(imgs) else "?"
+        print("   ", name, frame.get("symbol", "?"), frame.get("symbolLocation", ""))
+PY
     echo
   done
   echo "--- 系统日志（ReLesson） ---"
@@ -54,13 +70,15 @@ dump_diagnostics() {
   echo "--- 签名信息 ---"
   codesign -dvvv --entitlements :- "$APP" 2>&1 | head -40 || true
   spctl -a -vvv -t exec "$APP" 2>&1 || true
+  sw_vers || true
+  system_profiler SPDisplaysDataType 2>/dev/null | head -20 || true
 }
 
 direct_ok=1
 open_ok=1
 
 echo "== 方式 1：直接执行可执行文件（能截图）"
-RELESSON_SHOT="$SHOT" "$APP/Contents/MacOS/ReLesson" >"$STDOUT" 2>&1 &
+ELECTRON_ENABLE_LOGGING=1 RELESSON_SHOT="$SHOT" "$APP/Contents/MacOS/ReLesson" --enable-logging=stderr >"$STDOUT" 2>&1 &
 pid=$!
 if wait_for "内嵌页面导航" 90 "$pid"; then
   direct_ok=0
