@@ -6,6 +6,8 @@ directories:
   output: release
   buildResources: build
 
+asar: false
+
 files:
   - dist/**
   - package.json

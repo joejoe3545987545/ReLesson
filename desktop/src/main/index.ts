@@ -1,32 +1,80 @@
 import { app, BrowserWindow, ipcMain, Menu, shell } from "electron";
 import { appendFileSync, mkdirSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { BackendHandle, defaultDirs, pageUrl, startBackend } from "./backend";
 import { ChatMessage, runChat } from "./chat";
 import { SettingsStore } from "./settings";
 
+// ── 尽早写诊断日志：双击没窗口时，用户可以把 main.log 发过来 ──
+function bootLogFile(): string {
+  const base = process.env.APPDATA || path.join(os.tmpdir());
+  const dir = path.join(base, "ReLesson", "logs");
+  try {
+    mkdirSync(dir, { recursive: true });
+  } catch {
+    /* 目录建不了就退到临时目录 */
+  }
+  return path.join(dir, "main.log");
+}
+
+const bootFile = bootLogFile();
+
+function bootLog(line: string): void {
+  const text = `[${new Date().toISOString()}] ${line}\n`;
+  try {
+    appendFileSync(bootFile, text);
+  } catch {
+    /* 忽略 */
+  }
+  try {
+    console.log(text.trim());
+  } catch {
+    /* 忽略 */
+  }
+}
+
+process.on("uncaughtException", (error) => {
+  bootLog(`uncaughtException: ${error?.stack || String(error)}`);
+});
+process.on("unhandledRejection", (reason) => {
+  bootLog(`unhandledRejection: ${String(reason)}`);
+});
+
+bootLog(`=== 启动 ReLesson ${app.getVersion()}（packaged=${app.isPackaged}, electron=${process.versions.electron}）===`);
+
+// 本地家用工具：绕开 Chromium 沙箱与 GPU，避免个别机器上"点了没窗口"
+app.commandLine.appendSwitch("no-sandbox");
+app.commandLine.appendSwitch("disable-gpu");
+app.disableHardwareAcceleration();
 app.setName("ReLesson");
 
-const userData = app.getPath("userData");
+let userData = "";
+try {
+  userData = app.getPath("userData");
+} catch (error) {
+  userData = path.join(process.env.APPDATA || os.tmpdir(), "ReLesson");
+  bootLog(`getPath(userData) 失败：${String(error)}，退到 ${userData}`);
+}
+bootLog(`userData=${userData}`);
+bootLog(`resourcesPath=${process.resourcesPath}`);
+
 const dirs = defaultDirs(userData);
-mkdirSync(path.join(userData, "logs"), { recursive: true });
+try {
+  mkdirSync(path.join(userData, "logs"), { recursive: true });
+} catch {
+  /* 忽略 */
+}
 
 let mainWindow: BrowserWindow | null = null;
 let backend: BackendHandle | null = null;
 const settings = new SettingsStore(userData);
 
 function log(line: string): void {
-  const text = `[${new Date().toISOString()}] ${line}`;
-  try {
-    appendFileSync(dirs.logFile, text + "\n");
-  } catch {
-    /* 忽略日志写失败 */
-  }
-  console.log(text);
+  bootLog(line);
 }
 
 function resolveBackendLocation() {
-  // 打包态：resources/backend/relesson-backend(.exe)；开发态：仓库里的 lesson.py
   const binaryName = process.platform === "win32" ? "relesson-backend.exe" : "relesson-backend";
   const packaged = path.join(process.resourcesPath, "backend", binaryName);
   const devScript = path.resolve(__dirname, "..", "..", "..", "lesson.py");
@@ -75,7 +123,7 @@ function buildMenu(): void {
       label: "帮助",
       submenu: [
         { label: `版本 ${app.getVersion()}`, enabled: false },
-        { label: "打开日志", click: () => shell.openPath(dirs.logFile) },
+        { label: "打开日志", click: () => shell.openPath(bootFile) },
       ],
     },
   ];
@@ -83,33 +131,64 @@ function buildMenu(): void {
 }
 
 function createWindow(): void {
+  const indexPath = path.join(__dirname, "..", "renderer", "index.html");
+  const preloadPath = path.join(__dirname, "preload.js");
+  log(`创建窗口：index=${indexPath} preload=${preloadPath}`);
+
   mainWindow = new BrowserWindow({
     width: 1280,
     height: 860,
     minWidth: 1024,
     minHeight: 700,
+    show: false,
     title: "ReLesson",
     backgroundColor: "#f5f6f8",
     webPreferences: {
-      preload: path.join(__dirname, "preload.js"),
+      preload: preloadPath,
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: false,
     },
   });
-  mainWindow.loadFile(path.join(__dirname, "..", "renderer", "index.html"));
+
+  mainWindow.once("ready-to-show", () => {
+    log("窗口 ready-to-show，显示");
+    mainWindow?.show();
+    mainWindow?.focus();
+  });
+
+  mainWindow.webContents.on("did-fail-load", (_event, code, description, url) => {
+    log(`页面加载失败 code=${code} ${description} ${url}`);
+  });
+  mainWindow.webContents.on("render-process-gone", (_event, details) => {
+    log(`渲染进程退出：${JSON.stringify(details)}`);
+  });
+  mainWindow.webContents.on("preload-error", (_event, preloadPathValue, error) => {
+    log(`preload 出错 ${preloadPathValue}: ${String(error)}`);
+  });
+  mainWindow.webContents.on("console-message", (_event, level, message) => {
+    if (level >= 2) log(`[renderer] ${message}`);
+  });
+
+  mainWindow.loadFile(indexPath).catch((error) => {
+    log(`loadFile 失败：${String(error)}`);
+  });
+
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     if (url.startsWith("http://127.0.0.1:")) return { action: "allow" };
     shell.openExternal(url);
     return { action: "deny" };
   });
   mainWindow.on("closed", () => {
+    log("窗口已关闭");
     mainWindow = null;
   });
 }
 
 const lock = app.requestSingleInstanceLock();
+log(`单实例锁：${lock}`);
 if (!lock) {
+  bootLog("已有实例在运行，退出");
   app.quit();
 } else {
   app.on("second-instance", () => {
@@ -119,25 +198,38 @@ if (!lock) {
     }
   });
 
-  app.whenReady().then(async () => {
-    buildMenu();
-    createWindow();
-    try {
-      backend = await bootBackend();
-      mainWindow?.webContents.send("backend:ready", {
-        baseUrl: backend.baseUrl,
-        token: backend.token,
-        pageUrl: pageUrl(backend.baseUrl, backend.token),
-        userData,
-      });
-    } catch (error) {
-      log(`后端启动失败：${String(error)}`);
-      mainWindow?.webContents.send("backend:error", {
-        message: String(error),
-        logFile: dirs.logFile,
-      });
-    }
-  });
+  app
+    .whenReady()
+    .then(async () => {
+      log("app ready");
+      try {
+        buildMenu();
+        createWindow();
+      } catch (error) {
+        log(`创建窗口失败：${String(error)}`);
+        const { dialog } = require("electron") as typeof import("electron");
+        dialog.showErrorBox("ReLesson 启动失败", `${String(error)}\n\n日志：${bootFile}`);
+      }
+      try {
+        backend = await bootBackend();
+        log("向后端发送 ready");
+        mainWindow?.webContents.send("backend:ready", {
+          baseUrl: backend.baseUrl,
+          token: backend.token,
+          pageUrl: pageUrl(backend.baseUrl, backend.token),
+          userData,
+        });
+      } catch (error) {
+        log(`后端启动失败：${String(error)}`);
+        mainWindow?.webContents.send("backend:error", {
+          message: String(error),
+          logFile: bootFile,
+        });
+      }
+    })
+    .catch((error) => {
+      log(`whenReady 失败：${String(error)}`);
+    });
 }
 
 ipcMain.handle("backend:info", async () => {
@@ -150,7 +242,7 @@ ipcMain.handle("backend:info", async () => {
       userData,
     };
   }
-  return { ready: false, userData, logFile: dirs.logFile };
+  return { ready: false, userData, logFile: bootFile };
 });
 
 ipcMain.handle("settings:get", async () => settings.summary());
@@ -187,6 +279,10 @@ ipcMain.handle("dialog:reveal", async (_event, target: string) => {
     return { ok: true };
   }
   return { ok: false };
+});
+
+app.on("activate", () => {
+  if (!mainWindow) createWindow();
 });
 
 app.on("window-all-closed", () => {
