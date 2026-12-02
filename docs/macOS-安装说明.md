@@ -9,7 +9,7 @@
 - 「处理器」写着 **Intel** → 用 **x64** 安装包；
 - 拿不准就选 **x64**：Apple 芯片的 Mac 会提示安装 Rosetta，装完也能跑（只是慢一点）。
 
-安装包文件名长这样：`ReLesson-0.2.1-arm64.dmg` / `ReLesson-0.2.1-x64.dmg`。
+安装包文件名长这样：`ReLesson-0.2.1-arm64.dmg` / `ReLesson-0.2.1-x64.dmg`，在 [Releases 页面](https://github.com/joejoe3545987545/ReLesson/releases/latest) 下载（Windows 用户下 `ReLesson-Setup-0.2.1.exe`）。
 
 ## 2. 安装
 
@@ -66,7 +66,7 @@ xattr -dr com.apple.quarantine /Applications/ReLesson.app
 对话需要模型 API Key：点右上角「设置」，填入 DeepSeek 的 Key（默认接口 `https://api.deepseek.com/v1`）。不填也能正常记课时、报销、导出。
 
 **Q：提示系统版本太旧？**
-这个包要求 macOS 11 或更新版本（实际最低版本以安装包为准）。更老的系统需要自己用源码跑。
+这个包要求 macOS 11（Big Sur）或更新版本（安装包里写的是 `LSMinimumSystemVersion 11.0`）。更老的系统需要自己用源码跑。
 
 **Q：想直接从源码运行（不装 app）？**
 需要 Python 3 和 `openpyxl`。仓库根目录有 `启动课时表-mac.command`，双击即可（或在终端里执行）：

@@ -253,10 +253,12 @@ desktop/ 是 Electron 外壳：把现有页面装进桌面窗口，并带一个�
 
 ### macOS 版
 
-按芯片选安装包：
+安装包在 [Releases](https://github.com/joejoe3545987545/ReLesson/releases/latest) 里下载，按芯片选：
 
 - Apple 芯片（M1/M2/M3/M4）：`ReLesson-<版本>-arm64.dmg`
 - Intel 芯片：`ReLesson-<版本>-x64.dmg`（判断方法：苹果菜单 → 关于本机 → 芯片 / 处理器）
+
+Windows 用户下 `ReLesson-Setup-<版本>.exe`。
 
 安装和首次打开（包是 ad-hoc 签名、**未公证**，macOS 会拦一次）：
 
