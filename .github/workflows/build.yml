@@ -92,9 +92,6 @@ jobs:
 
       - name: 冒烟测试（后端启动 + 对话工具）
         working-directory: desktop
-        env:
-          # 明确用 setup-python 的解释器，避免 macOS 上 python3 指向系统裸 Python（没有 openpyxl）
-          RE_LESSON_PYTHON: ${{ env.pythonLocation }}${{ runner.os == 'Windows' && '\python.exe' || '/bin/python' }}
         run: node scripts/run-smoke.mjs
 
       - name: 打包安装文件
