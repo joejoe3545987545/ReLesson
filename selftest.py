@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 from datetime import date
 from pathlib import Path
@@ -920,6 +921,51 @@ def run() -> bool:
             )[0]
             check("课时写到该老师目录", len(lesson.load_db(li4_data)["records"]) == 1)
             check("别的老师不受影响", len(lesson.load_db(ws_data)["records"]) == 1)
+
+            # 用真正的 serve 命令起一遍：当前老师是新老师时，历史数据老师不能被映射到新老师目录
+            proc = subprocess.Popen(
+                [
+                    sys.executable, str(Path(lesson.__file__)), "serve",
+                    "--port", "0", "--print-ready", "--token", "sv",
+                    "--data-dir", str(ws_data), "--export-dir", str(ws_exports),
+                    "--gallery-file", str(ws_gallery),
+                ],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, encoding="utf-8", errors="replace",
+            )
+            try:
+                ready = None
+                for _ in range(60):
+                    line = proc.stdout.readline()
+                    if not line:
+                        break
+                    if line.strip().startswith("{"):
+                        payload = json.loads(line.strip())
+                        if payload.get("ready"):
+                            ready = payload
+                            break
+                check("serve 能输出 ready 行", ready is not None)
+                if ready:
+                    import urllib.request
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{ready['port']}/api/teachers",
+                        headers={"X-ReLesson-Token": "sv"},
+                    )
+                    served = json.loads(urllib.request.urlopen(req, timeout=10).read())
+                    legacy_stat = next(item for item in served["teachers"] if item["id"] == "t0")
+                    check("历史数据老师统计不串到当前老师",
+                          legacy_stat["sessions"] == 1,
+                          json.dumps(legacy_stat, ensure_ascii=False)[:160])
+                    page_text = urllib.request.urlopen(
+                        f"http://127.0.0.1:{ready['port']}/t/t0/?token=sv", timeout=10
+                    ).read().decode("utf-8")
+                    check("历史数据老师页面读自己的目录", "L20261126-01" in page_text)
+            finally:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    proc.kill()
 
             status, body = http_get("/api/teachers", {"X-ReLesson-Token": "t1k"})
             listing = json.loads(body)

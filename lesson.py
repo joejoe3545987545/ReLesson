@@ -6943,10 +6943,23 @@ def cmd_expense(args) -> int:
 
 
 def cmd_serve(args) -> int:
-    root, teacher, data_dir, export_dir, gallery = resolve_workspace(args)
-    db = load_db(data_dir)
-    pricing = load_pricing(data_dir)
-    refresh_exports(db, all_days(db), export_dir, gallery, pricing, teacher=teacher)
+    # 注意：这里给服务器的必须是「根目录默认路径」，不能传当前老师解析后的目录，
+    # 否则历史数据老师（base=null）会被映射到当前老师的工作区，统计/页面全串掉。
+    data_dir = Path(args.data_dir) if getattr(args, "data_dir", None) else DATA_DIR
+    export_dir = Path(args.export_dir) if getattr(args, "export_dir", None) else EXPORT_DIR
+    gallery = Path(args.gallery_file) if getattr(args, "gallery_file", None) else GALLERY_FILE
+    root = data_dir.resolve().parent
+    defaults = (data_dir, export_dir, gallery)
+    ensure_legacy_teacher(root, defaults)
+    ref = getattr(args, "teacher", None)
+    teacher = select_teacher(root, ref) if ref else current_teacher(load_roster(root))
+    if teacher is not None:
+        teacher_data, teacher_exports, teacher_gallery = teacher_paths(root, teacher, defaults)
+        db = load_db(teacher_data)
+        refresh_exports(
+            db, all_days(db), teacher_exports, teacher_gallery,
+            load_pricing(teacher_data), teacher=teacher,
+        )
     token = getattr(args, "token", None) or None
     server, port = _make_server(
         data_dir, export_dir, gallery, int(args.port), token=token, root=root
