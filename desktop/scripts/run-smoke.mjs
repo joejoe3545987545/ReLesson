@@ -3,6 +3,16 @@
 // 这样 CI 失败时不用登录也能看到关键报错。
 import { spawnSync } from "node:child_process";
 
+const py = process.env.RE_LESSON_PYTHON;
+if (py) {
+  const probe = spawnSync(py, ["-c", "import sys, openpyxl; print(sys.version.split()[0], openpyxl.__file__)"], {
+    encoding: "utf8",
+  });
+  const out = (probe.stdout || "").trim();
+  const err = (probe.stderr || "").trim().split("\n")[0] || "";
+  console.log(`[smoke] RE_LESSON_PYTHON=${py} rc=${probe.status} ${out} ${err}`);
+}
+
 const result = spawnSync("npm run smoke", {
   encoding: "utf8",
   shell: true,
