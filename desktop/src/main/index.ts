@@ -334,10 +334,14 @@ app.on("window-all-closed", () => {
   app.quit();
 });
 
-app.on("before-quit", async () => {
-  if (backend) {
-    const current = backend;
-    backend = null;
-    await current.close();
-  }
+let shuttingDown = false;
+app.on("before-quit", (event) => {
+  const current = backend;
+  backend = null;
+  if (!current || shuttingDown) return;
+  // Electron 不会等待 async 监听器，直接退出会把还在收尾的后端丢在后面，
+  // 所以先拦下这次退出，等后端真正结束（含 PyInstaller 的子进程）再退出。
+  event.preventDefault();
+  shuttingDown = true;
+  void current.close().finally(() => app.quit());
 });

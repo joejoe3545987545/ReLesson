@@ -57,6 +57,40 @@ function buildArgs(options: BackendOptions, token: string): string[] {
   ];
 }
 
+/** 连外壳带子进程一起结束：Windows 用 taskkill /T，POSIX 杀整个进程组。 */
+function killTree(proc: ChildProcessWithoutNullStreams): Promise<void> {
+  const pid = proc.pid;
+  if (!pid || proc.exitCode !== null) return Promise.resolve();
+  if (process.platform === "win32") {
+    return new Promise<void>((done) => {
+      const killer = spawn("taskkill", ["/pid", String(pid), "/T", "/F"], {
+        windowsHide: true,
+        stdio: "ignore",
+      });
+      killer.on("error", () => {
+        try {
+          proc.kill();
+        } catch {
+          /* 已经退出 */
+        }
+        done();
+      });
+      killer.on("exit", () => done());
+      setTimeout(done, 5000);
+    });
+  }
+  try {
+    process.kill(-pid, "SIGKILL");
+  } catch {
+    try {
+      proc.kill("SIGKILL");
+    } catch {
+      /* 已经退出 */
+    }
+  }
+  return Promise.resolve();
+}
+
 function spawnOnce(
   command: string,
   args: string[],
@@ -65,6 +99,9 @@ function spawnOnce(
 ): Promise<BackendHandle> {
   const proc = spawn(command, args, {
     windowsHide: true,
+    // PyInstaller 单文件会再拉起一个子进程跑真正的应用。让子进程自成一个进程组，
+    // 退出时才能整组杀掉（否则只杀掉外壳，真正的后端会残留并占着端口）。
+    detached: process.platform !== "win32",
     env: { ...process.env, PYTHONIOENCODING: "utf-8", PYTHONUNBUFFERED: "1" },
   });
   const listeners: Array<(line: string) => void> = [];
@@ -75,7 +112,7 @@ function spawnOnce(
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
-      proc.kill();
+      void killTree(proc);
       reject(new Error(`后端启动超时（${timeoutMs}ms）`));
     }, timeoutMs);
 
@@ -83,7 +120,7 @@ function spawnOnce(
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      proc.kill();
+      void killTree(proc);
       reject(error);
     };
 
@@ -110,16 +147,15 @@ function spawnOnce(
                 token: payload.token || token,
                 port: payload.port,
                 proc,
-                close: () =>
-                  new Promise<void>((done) => {
-                    if (proc.exitCode !== null) return done();
-                    proc.once("exit", () => done());
-                    proc.kill();
-                    setTimeout(() => {
-                      if (proc.exitCode === null) proc.kill("SIGKILL");
-                      done();
-                    }, 3000);
-                  }),
+                close: async () => {
+                  if (proc.exitCode !== null) return;
+                  const exited = new Promise<void>((done) => proc.once("exit", () => done()));
+                  await killTree(proc);
+                  await Promise.race([
+                    exited,
+                    new Promise<void>((done) => setTimeout(done, 3000)),
+                  ]);
+                },
                 onLog: (listener) => listeners.push(listener),
               };
               resolve(handle);

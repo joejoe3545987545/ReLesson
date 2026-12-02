@@ -1,8 +1,9 @@
-import { mkdtempSync, rmSync, existsSync, readFileSync } from "node:fs";
+import { mkdtempSync, existsSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
+import { removeSmokeDir, resolveSmokeBackend } from "./sidecar.mjs";
 
 const require = createRequire(import.meta.url);
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -16,7 +17,14 @@ if (!existsSync(scriptPath)) {
   process.exit(1);
 }
 
+// 优先冒烟测试「真正要发布的后端二进制」（dist-backend/relesson-backend），
+// 它内嵌了 openpyxl，和用户实际运行的完全一致；没有构建产物时才退回 python 脚本。
+const binaryPath = resolveSmokeBackend(repoRoot, tmp);
+if (binaryPath) console.log("后端二进制:", binaryPath);
+else console.log("后端二进制: 未构建，退回 python 脚本");
+
 const handle = await backendModule.startBackend({
+  binaryPath,
   scriptPath,
   dataDir: path.join(tmp, "data"),
   exportDir: path.join(tmp, "exports"),
@@ -61,7 +69,7 @@ try {
   }
 } finally {
   await handle.close();
-  rmSync(tmp, { recursive: true, force: true });
+  await removeSmokeDir(tmp);
 }
 
 if (failures > 0) {

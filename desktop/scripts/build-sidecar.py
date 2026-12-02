@@ -55,6 +55,17 @@ def main() -> int:
         return result.returncode
 
     produced = target / (NAME + (".exe" if sys.platform == "win32" else ""))
+    if sys.platform == "darwin":
+        # Apple Silicon 上未签名的二进制会被系统直接杀掉；先做 ad-hoc 签名，
+        # 这样冒烟测试能跑，electron-builder 打包时还会用 mac.binaries 再签一次。
+        print("codesign (ad-hoc):", produced)
+        for args in (
+            ["codesign", "--force", "--sign", "-", "--timestamp=none", str(produced)],
+            ["codesign", "--verify", "--strict", str(produced)],
+        ):
+            done = subprocess.run(args)
+            if done.returncode != 0:
+                return done.returncode
     print(f"sidecar: {produced} ({produced.stat().st_size / 1024 / 1024:.1f} MB)")
     return 0
 

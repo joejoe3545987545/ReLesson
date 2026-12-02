@@ -1,8 +1,9 @@
 import { createRequire } from "node:module";
-import { mkdtempSync, rmSync, existsSync, readFileSync } from "node:fs";
+import { mkdtempSync, existsSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { removeSmokeDir, resolveSmokeBackend } from "./sidecar.mjs";
 
 const require = createRequire(import.meta.url);
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -12,7 +13,10 @@ const chatModule = require(path.join(repoRoot, "dist", "main", "chat.js"));
 
 const tmp = mkdtempSync(path.join(tmpdir(), "relesson-chat-"));
 const scriptPath = path.resolve(repoRoot, "..", "lesson.py");
+// 有构建好的 sidecar 就用它（和发布版一致，内嵌 openpyxl），否则退回 python 脚本
+const binaryPath = resolveSmokeBackend(repoRoot, tmp);
 const handle = await backendModule.startBackend({
+  binaryPath,
   scriptPath,
   dataDir: path.join(tmp, "data"),
   exportDir: path.join(tmp, "exports"),
@@ -91,7 +95,7 @@ try {
 } finally {
   globalThis.fetch = realFetch;
   await handle.close();
-  rmSync(tmp, { recursive: true, force: true });
+  await removeSmokeDir(tmp);
 }
 
 if (failures > 0) {
