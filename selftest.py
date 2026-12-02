@@ -775,7 +775,11 @@ def run() -> bool:
             check("无令牌访问 API 被拒", http_get("/api/ping")[0] == 403)
             check("带令牌访问 API 放行", http_get("/api/ping", {"X-ReLesson-Token": "t0k"})[0] == 200)
             check("页面无令牌 401", http_get("/")[0] == 401)
-            check("页面带令牌可打开", http_get("/?token=t0k")[0] == 200)
+            status_page, body_page = http_get("/?token=t0k")
+            text_page = body_page.decode("utf-8")
+            check("页面带令牌可打开", status_page == 200)
+            check("页面内嵌真实令牌", '"token": "t0k"' in text_page and '__RELESSON_TOKEN__' not in text_page,
+                  text_page[text_page.find('"token"'):text_page.find('"token"') + 40])
 
             status, body = http_post("/api/tool", {"name": "add_lesson_text", "arguments": {"text": "11月26号下午2点到4点 数学 张三 初二"}}, {"X-ReLesson-Token": "t0k"})
             added = json.loads(body)

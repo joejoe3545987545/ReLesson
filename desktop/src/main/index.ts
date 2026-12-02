@@ -136,8 +136,8 @@ function createWindow(): void {
   log(`创建窗口：index=${indexPath} preload=${preloadPath}`);
 
   mainWindow = new BrowserWindow({
-    width: 1280,
-    height: 860,
+    width: 1400,
+    height: 900,
     minWidth: 1024,
     minHeight: 700,
     show: false,

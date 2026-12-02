@@ -2567,6 +2567,23 @@ GALLERY_TEMPLATE = r"""<!doctype html>
 <script type="application/json" id="lesson-data">__DATA_JSON__</script>
 <script>
 const DATA = JSON.parse(document.getElementById('lesson-data').textContent);
+  // 桌面应用里页面被 file:// 顶层 iframe 包住时，SameSite cookie 可能被浏览器拦下，
+  // 这里给同源 /api/ 请求自动补 token（普通浏览器访问时 DATA.token 为空，不影响）。
+  if (DATA.token) {
+    const __reLessonFetch = window.fetch ? window.fetch.bind(window) : null;
+    if (__reLessonFetch) {
+      window.fetch = function (url, options) {
+        try {
+          const text = String(url);
+          if (text.indexOf('/api/') >= 0 && text.indexOf('token=') < 0) {
+            const sep = text.indexOf('?') >= 0 ? '&' : '?';
+            return __reLessonFetch(text + sep + 'token=' + encodeURIComponent(DATA.token), options);
+          }
+        } catch (err) { /* 忽略 */ }
+        return __reLessonFetch(url, options);
+      };
+    }
+  }
 const PRICING = DATA.pricing || { tiers: [] };
 const WEEKDAYS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
 
@@ -4141,6 +4158,7 @@ def build_gallery_html(
         "lastView": load_ui_state(export_dir.parent / "data").get("lastView", ""),
         "columns": load_ui_state(export_dir.parent / "data").get("columns", {}),
         "generatedAt": datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "token": "__RELESSON_TOKEN__",
     }
     data_json = json.dumps(payload, ensure_ascii=False).replace("<", "\\u003c")
     build_id = hashlib.sha1(GALLERY_TEMPLATE.encode("utf-8")).hexdigest()[:6]
@@ -4359,6 +4377,9 @@ class _LessonHandler(BaseHTTPRequestHandler):
 
     def _send_page(self) -> None:
         data = Path(self.gallery_file).read_bytes()
+        token_value = getattr(self, "token", None) or ""
+        if b"__RELESSON_TOKEN__" in data:
+            data = data.replace(b"__RELESSON_TOKEN__", token_value.encode("utf-8"))
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
