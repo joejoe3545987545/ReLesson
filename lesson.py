@@ -3696,6 +3696,7 @@ function openPickerFor(btn) {
   pickerState = {
     key: key,
     mode: mode,
+    anchor: btn,
     from: String(current.from || '').slice(0, 10),
     to: String(current.to || '').slice(0, 10),
     month: pickerMonthOf(current.from),
@@ -3703,13 +3704,32 @@ function openPickerFor(btn) {
   renderPicker();
   if (!pop) return;
   pop.style.display = 'block';
-  if (typeof btn.getBoundingClientRect === 'function' && typeof window !== 'undefined') {
-    const rect = btn.getBoundingClientRect();
-    const width = 330;
-    const left = Math.max(8, Math.min(rect.left, (window.innerWidth || 1200) - width - 12));
-    pop.style.left = left + 'px';
-    pop.style.top = Math.round(rect.bottom + 6) + 'px';
+  pickerPosition();
+}
+// 日历浮层是 position:fixed，坐标只在打开时算一次；页面一滚它就会停在原地，
+// 所以滚动/改窗口大小时按按钮当前位置重新摆一次，按钮滚出视野就收起来。
+function pickerPosition() {
+  const pop = document.getElementById('calpick');
+  const st = pickerState;
+  if (!pop || !st || !st.anchor) return;
+  if (typeof window === 'undefined') return;
+  if (pop.style.display === 'none') return;
+  if (typeof st.anchor.getBoundingClientRect !== 'function') return;
+  const rect = st.anchor.getBoundingClientRect();
+  const viewW = window.innerWidth || 1200;
+  const viewH = window.innerHeight || 800;
+  const margin = 8;
+  if (rect.bottom < 0 || rect.top > viewH) { closePicker(); return; }
+  const width = pop.offsetWidth || 330;
+  const height = pop.offsetHeight || 0;
+  const left = Math.max(margin, Math.min(rect.left, viewW - width - margin));
+  let top = rect.bottom + 6;
+  if (height && top + height > viewH - margin) {
+    const above = rect.top - 6 - height;
+    top = above >= margin ? above : Math.max(margin, viewH - height - margin);
   }
+  pop.style.left = Math.round(left) + 'px';
+  pop.style.top = Math.round(top) + 'px';
 }
 function renderPicker() {
   const pop = document.getElementById('calpick');
@@ -3746,6 +3766,8 @@ function renderPicker() {
     '<button type="button" class="btn" onclick="closePicker()">取消</button>' +
     '<button type="button" class="btn primary" onclick="applyPicker()">确定</button>' +
     '</div></div>';
+  // 月份切换后浮层高度可能变（5 行→6 行），重新摆一次位置，避免超出窗口底部
+  pickerPosition();
 }
 function pickerPick(iso) {
   const st = pickerState;
@@ -3816,6 +3838,11 @@ function onPickerClick(event) {
 }
 if (typeof document.addEventListener === 'function') {
   document.addEventListener('click', onPickerClick);
+}
+// 滚动事件不冒泡，但捕获阶段能经过 window，所以用 capture 监听，页面内滚动容器也覆盖得到。
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('scroll', pickerPosition, true);
+  window.addEventListener('resize', pickerPosition);
 }
 /* CALPICK-END */
 /* EXPENSE-BEGIN */

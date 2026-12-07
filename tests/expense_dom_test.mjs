@@ -48,6 +48,15 @@ function loadBlock(data) {
   const inputs = {};
   const rows = new Map();
   const pickButtons = new Map();
+  // 日期浮层是 fixed 定位，靠 window 的 scroll/resize 事件重新贴回按钮；
+  // 这里给个能收集监听器的假 window，方便测「滚动后浮层跟着走」。
+  const listeners = {};
+  const fakeWindow = {
+    innerWidth: 1200,
+    innerHeight: 800,
+    addEventListener(type, fn) { (listeners[type] = listeners[type] || []).push(fn); },
+  };
+  const fire = (type) => (listeners[type] || []).forEach((fn) => fn());
   const calls = { toasts: [], posts: [], reloads: 0, opened: [], responseQueue: [], response: { ok: true, warnings: [] } };
   const document = {
     getElementById(id) { return elements[id] || inputs[id] || null; },
@@ -62,6 +71,7 @@ function loadBlock(data) {
   };
   const sandbox = {
     document,
+    window: fakeWindow,
     location: { reload() { calls.reloads += 1; } },
     DATA: { expenses: data, expenseLinks: { master: '' } },
     money(v) { return '¥' + Number(v).toFixed(2).replace(/\.00$/, ''); },
@@ -79,7 +89,7 @@ function loadBlock(data) {
   createContext(sandbox);
   runInContext(block, sandbox, { filename: 'expense.js' });
   return {
-    sandbox, elements, inputs, rows, calls,
+    sandbox, elements, inputs, rows, calls, fire, listeners,
     confirmBox: elements['say-confirm'],
     calpick: elements.calpick,
     setPickButton: (key, btn) => pickButtons.set(key, btn),
@@ -365,6 +375,31 @@ const tick = () => new Promise((r) => setTimeout(r, 0));
   await tick();
   sandbox.cancelSayDelete();
   check('报销删除：取消就不删', calls.posts.length === 1 && confirmBox.style.display === 'none');
+}
+
+// 12. 日期浮层跟着页面滚动（fixed 定位只算一次坐标会「停在原地」）
+{
+  const { sandbox, elements, setPickButton, fire, listeners } = loadBlock(sample);
+  sandbox.renderExpensePanel();
+  const rect = { left: 100, top: 500, bottom: 520 };
+  const btn = {
+    getAttribute: (n) => ({ 'data-key': 'new-travel', 'data-mode': 'range' }[n] || null),
+    getBoundingClientRect: () => ({ ...rect }),
+  };
+  setPickButton('new-travel', btn);
+  sandbox.openPickerFor(btn);
+  check('日历浮层打开时贴住按钮', elements.calpick.style.top === '526px', elements.calpick.style.top);
+  check('注册了滚动监听', (listeners.scroll || []).length > 0, JSON.stringify(Object.keys(listeners)));
+
+  rect.top = 100;
+  rect.bottom = 120;  // 页面向下滚了 400px
+  fire('scroll');
+  check('滚动后浮层跟着上移', elements.calpick.style.top === '126px', elements.calpick.style.top);
+
+  rect.top = -400;
+  rect.bottom = -380;  // 按钮被滚出视口
+  fire('scroll');
+  check('按钮滚出视口就收起浮层', elements.calpick.style.display === 'none', elements.calpick.style.display);
 }
 
 console.log('');
