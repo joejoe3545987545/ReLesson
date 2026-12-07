@@ -61,11 +61,28 @@ try {
   const added = await add.json();
   check("工具加课时", add.ok && added.ok && (added.records || []).length === 1, JSON.stringify(added).slice(0, 160));
 
+  // 名字紧跟年级（括号里写年级）也要认出来：毛俊杰(初三) 曾经会报「没认出学生名字」
+  const paren = await fetch(`${handle.baseUrl}/api/tool`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-ReLesson-Token": handle.token },
+    body: JSON.stringify({
+      name: "add_lesson_text",
+      arguments: { text: "11月27号上午9点到10点 英语 毛俊杰(初三)" },
+    }),
+  });
+  const parenBody = await paren.json();
+  const parenRecord = (parenBody.records || [])[0] || {};
+  check(
+    "名字紧跟括号年级",
+    paren.ok && parenBody.ok && (parenRecord.students || []).join() === "毛俊杰" && parenRecord.grade === "初三",
+    JSON.stringify(parenBody).slice(0, 200),
+  );
+
   const lessonsFile = path.join(tmp, "data", "lessons.json");
   check("数据已落盘", existsSync(lessonsFile));
   if (existsSync(lessonsFile)) {
     const payload = JSON.parse(readFileSync(lessonsFile, "utf8"));
-    check("记录条数", (payload.records || []).length === 1, String((payload.records || []).length));
+    check("记录条数", (payload.records || []).length === 2, String((payload.records || []).length));
   }
 } finally {
   await handle.close();

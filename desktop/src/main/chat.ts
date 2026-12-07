@@ -170,8 +170,48 @@ const TOOLS = [
   },
 ];
 
-async function callTool(deps: ChatDeps, name: string, args: unknown): Promise<string> {
-  const response = await fetch(`${deps.backendBase}/api/tool`, {
+function toolCallIds(message: ChatMessage): string[] {
+  const calls = Array.isArray(message.tool_calls) ? (message.tool_calls as ToolCall[]) : [];
+  return calls.map((call) => call?.id).filter((id): id is string => Boolean(id));
+}
+
+/**
+ * 把历史记录整理成模型接口能接受的样子。
+ *
+ * 接口对工具消息的要求是「role=tool 必须是对前面某条 assistant.tool_calls 的回应」，
+ * 所以要么把 assistant（带 tool_calls）和它的全部 tool 回应一起留着，要么整组丢掉；
+ * 只留一半就会 400：Messages with role 'tool' must be a response to a preceding
+ * message with 'tool_calls'。
+ */
+export function sanitizeHistory(history: ChatMessage[]): ChatMessage[] {
+  const kept: ChatMessage[] = [];
+  for (let index = 0; index < history.length; index += 1) {
+    const message = history[index];
+    if (!message || message.role === "system" || message.role === "tool") continue;
+
+    const ids = message.role === "assistant" ? toolCallIds(message) : [];
+    if (ids.length === 0) {
+      kept.push(message);
+      continue;
+    }
+
+    const answers = new Map<string, ChatMessage>();
+    let cursor = index + 1;
+    while (cursor < history.length && history[cursor]?.role === "tool") {
+      const id = history[cursor].tool_call_id ?? "";
+      if (ids.includes(id) && !answers.has(id)) answers.set(id, history[cursor]);
+      cursor += 1;
+    }
+    if (answers.size === ids.length) {
+      kept.push(message);
+      for (const id of ids) kept.push(answers.get(id) as ChatMessage);
+    }
+    index = cursor - 1;
+  }
+  return kept;
+}
+
+async function callTool(deps: ChatDeps, name: string, args: unknown): Promise<string> {  const response = await fetch(`${deps.backendBase}/api/tool`, {
     method: "POST",
     headers: { "Content-Type": "application/json", "X-ReLesson-Token": deps.token },
     body: JSON.stringify({ name, arguments: args ?? {} }),
@@ -202,7 +242,7 @@ export async function runChat(
         "新增或删除老师后，提醒用户回「老师列表」主页查看。" +
         "日期按 YYYY-MM-DD 传给工具。回答用简体中文，简短、直接。",
     },
-    ...history,
+    ...sanitizeHistory(history),
     { role: "user", content: userText },
   ];
 
@@ -247,8 +287,8 @@ export async function runChat(
     }
   }
 
-  const clean = messages.filter(
-    (item) => item.role !== "system" && !(item.role === "assistant" && !item.content && item.tool_calls),
-  );
+  // 回传给渲染进程的历史里保留完整的「assistant.tool_calls + tool 回应」，
+  // 下一轮才能接着上下文；不完整的工具组由 sanitizeHistory 在下一次请求前丢掉。
+  const clean = sanitizeHistory(messages.filter((item) => item.role !== "system"));
   return { reply: reply || "已经处理好了。", history: clean };
 }

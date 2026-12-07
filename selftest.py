@@ -559,6 +559,25 @@ def run() -> bool:
         check("课时：金额被忽略并提示", len(items) == 1 and any("金额" in w for w in warns), str(warns))
         items, _ = lesson.parse_lesson_text("11月3号上午9点到10点半教了张三、李四初二数学", base)
         check("课时：顿号分学生", items[0]["students"] == ["张三", "李四"], str(items))
+        items, _ = lesson.parse_lesson_text("11月3号下午2点到3点半 数学 毛俊杰(初三)", base)
+        check(
+            "课时：名字紧跟年级（半角括号）",
+            items[0]["students"] == ["毛俊杰"] and items[0]["grade"] == "初三",
+            str(items),
+        )
+        items, _ = lesson.parse_lesson_text("11月3号下午2点到3点半 数学 毛俊杰（初三）", base)
+        check(
+            "课时：名字紧跟年级（全角括号）",
+            items[0]["students"] == ["毛俊杰"] and items[0]["grade"] == "初三",
+            str(items),
+        )
+        items, warns = lesson.parse_lesson_text("11月3号下午2点到3点半教了毛俊杰(初三)和许洛奇(初二)数学", base)
+        check(
+            "课时：两个年级不串成人名",
+            items[0]["students"] == ["毛俊杰", "许洛奇"] and items[0]["grade"] == "初三",
+            str(items),
+        )
+        check("课时：两个年级给提示", any("多个年级" in w for w in warns), str(warns))
         check("课时：缺时间报错", raises(lambda: lesson.parse_lesson_text("11月3号教了张三初二数学", base), lesson.ValidationError))
         check("课时：缺科目报错", raises(lambda: lesson.parse_lesson_text("11月3号下午2点到3点半教了张三初二", base), lesson.ValidationError))
         check("课时：缺年级报错", raises(lambda: lesson.parse_lesson_text("11月3号下午2点到3点半教了张三数学", base), lesson.ValidationError))

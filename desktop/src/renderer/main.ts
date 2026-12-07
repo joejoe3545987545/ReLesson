@@ -96,6 +96,11 @@ function showError(message: string, logFile: string): void {
   };
 }
 
+function cleanError(raw?: string): string {
+  const text = String(raw || "未知错误").replace(/^Error:\s*/, "").trim();
+  return text || "未知错误";
+}
+
 function renderChat(): void {
   chatBody.innerHTML = "";
   if (items.length === 0) {
@@ -131,10 +136,10 @@ async function send(): Promise<void> {
       items[pendingIndex] = { role: "assistant", content: result.reply || "已处理" };
       history = Array.isArray(result.history) ? result.history : history;
     } else {
-      items[pendingIndex] = { role: "assistant", content: `出错了：${result.error || "未知错误"}` };
+      items[pendingIndex] = { role: "assistant", content: `出错了：${cleanError(result.error)}` };
     }
   } catch (error) {
-    items[pendingIndex] = { role: "assistant", content: `出错了：${String(error)}` };
+    items[pendingIndex] = { role: "assistant", content: `出错了：${cleanError(String(error))}` };
   } finally {
     chatSend.disabled = false;
     renderChat();

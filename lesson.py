@@ -1791,14 +1791,28 @@ _LESSON_STOP_WORDS = (
     "家", "线上", "线下", "上课了", "补",
 )
 _LESSON_GRADE_SORTED = sorted(GRADE_TOKENS, key=len, reverse=True)
+# 人名分隔符：顿号/逗号/空白/连词/斜杠/各种括号与引号。
+# 括号必须算分隔符：「毛俊杰(初三)」去掉年级后剩下「毛俊杰(」，
+# 不拆的话括号会粘在名字上导致认不出学生。
+_LESSON_NAME_SPLIT_RE = re.compile(
+    r"[、,，;；\s和跟与及/()（）\[\]【】「」『』《》<>·.．。:：!！?？\"'“”‘’]+"
+)
 
 
 def _lesson_grade_in(text: str) -> tuple[str, int]:
+    """找年级词：取句子中**最靠前**的那个（同位置取更长的写法）。
+
+    不能只按长度排完取第一个命中的词——那样「初三…初二」两个年级都出现时，
+    结果取决于集合的遍历顺序，同样的输入可能给出不同年级。
+    """
+    best = ("", -1)
     for token in _LESSON_GRADE_SORTED:
         index = text.find(token)
-        if index >= 0:
-            return token, index
-    return "", -1
+        if index < 0:
+            continue
+        if best[1] < 0 or index < best[1] or (index == best[1] and len(token) > len(best[0])):
+            best = (token, index)
+    return best
 
 
 def _lesson_subject_in(text: str) -> tuple[str, int]:
@@ -1815,7 +1829,9 @@ def _lesson_names(text: str) -> list[str]:
     rest = text
     for word in _LESSON_STOP_WORDS:
         rest = rest.replace(word, " ")
-    chunks = [chunk.strip() for chunk in re.split(r"[、,，;；\s和跟与及/]+", rest) if chunk.strip()]
+    # 括号也要当分隔符：「毛俊杰(初三)」里年级被抹掉后会剩下光秃秃的括号，
+    # 不拆开的话整段「毛俊杰(」都过不了纯中文的人名校验。
+    chunks = [chunk.strip() for chunk in _LESSON_NAME_SPLIT_RE.split(rest) if chunk.strip()]
     names = [
         chunk for chunk in chunks
         if 2 <= len(chunk) <= 4 and re.fullmatch(r"[\u4e00-\u9fa5]+", chunk)
@@ -1899,6 +1915,21 @@ def parse_lesson_text(text: str, today: date | None = None) -> tuple[list[dict],
             raise ValidationError(f"「{seg}」没认出年级——说「初二 / 高一」这种")
         spans.append((grade_index, grade_index + len(grade_token)))
         grade = normalize_grade(grade_token)
+        # 句子里可能出现不止一个年级（两位学生不同年级）：把**所有**年级词都从
+        # 「学生名」候选里抹掉，否则第二个年级会被当成学生名。
+        for token in _LESSON_GRADE_SORTED:
+            cursor = 0
+            while True:
+                index = seg.find(token, cursor)
+                if index < 0:
+                    break
+                spans.append((index, index + len(token)))
+                cursor = index + len(token)
+        others = sorted({normalize_grade(t) for t in _LESSON_GRADE_SORTED if t in seg} - {grade})
+        if others:
+            warnings.append(
+                f"「{seg}」里有多个年级（{'/'.join([grade] + others)}），这条按「{grade}」记；不同年级请分开录入"
+            )
 
         chars = list(seg)
         for first, last in spans:

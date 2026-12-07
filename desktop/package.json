@@ -1,7 +1,7 @@
 {
   "name": "relesson-desktop",
   "productName": "ReLesson",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "private": true,
   "description": "ReLesson 课时/报销记录工具（Windows / macOS 桌面版）",
   "main": "dist/main/index.js",

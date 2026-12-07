@@ -34,12 +34,14 @@ const check = (name, ok, extra = "") => {
 
 // 假的模型服务：第一轮要求调用 add_lesson_text，第二轮给出结论
 const calls = [];
+let requestCount = 0;
 const realFetch = globalThis.fetch;
 globalThis.fetch = async (url, init) => {
   const text = String(url);
   if (text.includes("/chat/completions")) {
     calls.push(JSON.parse(String(init.body)));
-    if (calls.length === 1) {
+    requestCount += 1;
+    if (requestCount === 1) {
       return new Response(
         JSON.stringify({
           choices: [
@@ -76,9 +78,28 @@ const fakeSettings = {
   apiKey: () => "sk-fake",
 };
 
+// 按接口规则检查：role=tool 必须是对前面某条 assistant.tool_calls 的回应，
+// 而且 assistant 声明的每个 id 都要有对应回应。
+function toolPairsValid(messages) {
+  const open = new Map();
+  for (const message of messages) {
+    if (message.role === "tool") {
+      if (!open.has(message.tool_call_id)) return false;
+      open.delete(message.tool_call_id);
+      continue;
+    }
+    if (open.size > 0) return false;
+    if (message.role === "assistant" && Array.isArray(message.tool_calls)) {
+      for (const call of message.tool_calls) open.set(call.id, true);
+    }
+  }
+  return open.size === 0;
+}
+
 try {
+  const deps = { backendBase: handle.baseUrl, token: handle.token, settings: fakeSettings };
   const result = await chatModule.runChat(
-    { backendBase: handle.baseUrl, token: handle.token, settings: fakeSettings },
+    deps,
     [],
     "帮我记一下 11月26号下午2点到3点 数学 张三 初二",
   );
@@ -86,6 +107,26 @@ try {
   check("调用了工具轮次", calls.length >= 2, String(calls.length));
   const toolMessage = calls[1].messages.find((m) => m.role === "tool");
   check("工具结果回灌给模型", Boolean(toolMessage) && toolMessage.content.includes("records"), String(toolMessage?.content).slice(0, 80));
+  check("首轮请求的工具配对正确", toolPairsValid(calls[0].messages));
+
+  // 第二轮：带着上一轮历史继续问。旧实现会把 assistant.tool_calls 过滤掉只留 tool 消息，
+  // 接口直接 400：Messages with role 'tool' must be a response to a preceding message with 'tool_calls'。
+  calls.length = 0;
+  await chatModule.runChat(deps, result.history, "那这条是几点的课？");
+  check("第二轮带上了工具上下文", calls[0].messages.some((m) => m.role === "tool"), String(calls[0].messages.length));
+  check("第二轮工具配对正确", toolPairsValid(calls[0].messages), JSON.stringify(calls[0].messages.map((m) => m.role)));
+
+  // 旧版本存下来的坏历史（孤立 tool 消息）要被丢掉，不能原样发给模型
+  calls.length = 0;
+  await chatModule.runChat(
+    deps,
+    [
+      { role: "tool", tool_call_id: "d2aa85e8-d07f-4cea-810c-099b3143f309", content: "{}" },
+      { role: "user", content: "确认" },
+    ],
+    "确认",
+  );
+  check("孤立 tool 消息被丢掉", calls[0].messages.every((m) => m.role !== "tool"), JSON.stringify(calls[0].messages.map((m) => m.role)));
 
   const lessonsFile = path.join(tmp, "data", "lessons.json");
   check("课时已落盘", existsSync(lessonsFile));
