@@ -21,9 +21,11 @@ const RULES = [
   { id: 'rbig', name: '大班笔试', fixed: true, class_type: 'big', amount: 0, start_from: 2, extra_per_student: 0 },
   { id: 'rsmall', name: '小班加价', fixed: false, class_type: 'small', amount: 0, start_from: 2, extra_per_student: 50 },
   { id: 'rbigopen', name: '大班不固定', fixed: false, class_type: 'big', amount: 0, start_from: 1, extra_per_student: 30 },
-  { id: 'ramount', name: '大班 150/时', fixed: false, class_type: 'big', amount: 150, start_from: 2, extra_per_student: 0 }
+  { id: 'ramount', name: '大班 150/时', fixed: false, class_type: 'big', amount: 150, start_from: 2, extra_per_student: 0 },
+  { id: 'rgrade', name: '按年级小班', fixed: false, class_type: 'small', amount: 0,
+    rates: [{ grade: '初二', hourly: 150 }, { grade: '初三', hourly: 180 }], start_from: 2, extra_per_student: 50 }
 ];
-const TIER = { id: 'junior', name: '初中', grades: ['初二'], hourly: 100, group: { start_from: 2, extra_per_student: 0 } };
+const TIER = { id: 'junior', name: '初中', grades: ['初二', '高一'], hourly: 100, group: { start_from: 2, extra_per_student: 0 } };
 
 function load(options = {}) {
   const html = readFileSync(gallery, 'utf8');
@@ -112,6 +114,25 @@ const record = (over = {}) => Object.assign(
   check('填了金额没年级也能算', noGrade.total === 300 && !noGrade.reason, JSON.stringify(noGrade));
   const manyPeople = sandbox.priceOf(record({ rule: 'ramount', students: ['甲', '乙', '丙'] }));
   check('大班按金额也不按人头', manyPeople.total === 300 && manyPeople.extra === 0, JSON.stringify(manyPeople));
+}
+
+// 4.2 小班课按年级设每小时课时费：有该年级就用，没有回落到年级段单价
+{
+  const { sandbox } = load();
+  const g2 = sandbox.priceOf(record({ rule: 'rgrade' }));
+  check('按年级取单价（初二 150）', g2.base === 300 && g2.total === 400, JSON.stringify(g2));
+  check('按年级单价来源标成规则单价', g2.tier === '规则单价', String(g2.tier));
+  const g3 = sandbox.priceOf(record({ rule: 'rgrade', grade: '初三' }));
+  check('按年级取单价（初三 180）', g3.base === 360 && g3.total === 460, JSON.stringify(g3));
+  const fallback = sandbox.priceOf(record({ rule: 'rgrade', grade: '高一' }));
+  check('没设的年级回落到年级段', fallback.base === 200 && fallback.tier === '初中' && fallback.total === 300,
+    JSON.stringify(fallback));
+  const summary = sandbox.ruleShortText(sandbox.ruleById('rgrade'));
+  check('规则摘要写按年级', summary.indexOf('按年级') >= 0 && summary.indexOf('150') >= 0, summary);
+  const hint = sandbox.ruleHintText(sandbox.ruleById('rgrade'));
+  check('规则提示列出每个年级', hint.indexOf('初二') >= 0 && hint.indexOf('初三') >= 0 && hint.indexOf('180') >= 0, hint);
+  const bigAmountShort = sandbox.ruleShortText(sandbox.ruleById('ramount'));
+  check('大班金额规则摘要不变', bigAmountShort.indexOf('¥150/时') >= 0, bigAmountShort);
 }
 
 // 5. 规则被删除：回退年级段，并标记 ruleMissing

@@ -72,6 +72,10 @@ function loadHome(data) {
     'new-rule-type': segStub('small'),
     'new-rule-type-hint': { textContent: '' },
     'new-rule-amount': { value: '', addEventListener() {} },
+    'new-rule-amount-wrap': { style: {} },
+    'new-rule-rates': { style: {} },
+    'new-rule-rate-rows': fakeRateBox(),
+    'new-rule-pay-hint': { textContent: '' },
     'new-rule-from': { value: '2', disabled: false },
     'new-rule-extra': { value: '0', disabled: false },
   };
@@ -113,6 +117,43 @@ function segStub(value = 'small') {
     querySelectorAll() { return []; },
   };
   return el;
+}
+
+// 「按年级每小时课时费」的行容器：只实现被用到的几个方法
+function fakeRateBox() {
+  const box = {
+    _rows: [],
+    insertAdjacentHTML(_pos, html) {
+      if (html.indexOf('rate-empty') >= 0) return null;
+      const grade = (html.match(/<option value="([^"]+)" selected>/) || [])[1] || '';
+      const hourly = (html.match(/class="rate-hourly"[^>]*value="([^"]*)"/) || [])[1] || '';
+      const el = {
+        scope: 'new',
+        grade: grade,
+        hourly: Number(hourly) || 0,
+        parentNode: box,
+        getAttribute(name) { return name === 'data-scope' ? el.scope : null; },
+        querySelector(sel) {
+          if (sel === '.rate-grade') return { value: el.grade };
+          if (sel === '.rate-hourly') return { value: el.hourly ? String(el.hourly) : '' };
+          return null;
+        },
+      };
+      box._rows.push(el);
+      return el;
+    },
+    querySelectorAll(sel) { return sel === '.rate-row' ? box._rows.slice() : []; },
+    querySelector() { return null; },
+    removeChild(el) {
+      const index = box._rows.indexOf(el);
+      if (index >= 0) box._rows.splice(index, 1);
+    },
+  };
+  Object.defineProperty(box, 'innerHTML', {
+    get() { return ''; },
+    set(value) { if (!value) box._rows.length = 0; },
+  });
+  return box;
 }
 
 const fixture = {
@@ -241,6 +282,8 @@ try {
         rules: [
           { id: 'rbig', name: '大班笔试', fixed: true, class_type: 'big', amount: 300, start_from: 2, extra_per_student: 0 },
           { id: 'rsmall', name: '小班加价', fixed: false, class_type: 'small', amount: 0, start_from: 2, extra_per_student: 50 },
+          { id: 'rgrade', name: '按年级小班', fixed: false, class_type: 'small', amount: 0,
+            rates: [{ grade: '初二', hourly: 150 }, { grade: '初三', hourly: 180 }], start_from: 2, extra_per_student: 50 },
         ],
         usage: { rbig: 3 },
         error: '',
@@ -249,7 +292,7 @@ try {
     const { sandbox, elements, calls } = loadHome(withRules);
     sandbox.showRules(true);
     check('切到规则面板', elements['rules-view'].hidden === false && elements['teacher-view'].hidden === true);
-    check('规则条数徽标', elements['rules-count'].textContent === '2 条', elements['rules-count'].textContent);
+    check('规则条数徽标', elements['rules-count'].textContent === '3 条', elements['rules-count'].textContent);
     check('规则卡片渲染', elements['rule-list'].innerHTML.indexOf('大班笔试') >= 0
       && elements['rule-list'].innerHTML.indexOf('小班加价') >= 0, elements['rule-list'].innerHTML.slice(0, 120));
     check('规则卡片显示使用中', elements['rule-list'].innerHTML.indexOf('使用中：<b>3</b> 节课') >= 0,
@@ -269,7 +312,18 @@ try {
     check('小班规则加价项可编辑',
       elements['rule-list'].innerHTML.indexOf('id="rule-from-rsmall" value="2">') >= 0,
       elements['rule-list'].innerHTML.slice(0, 900));
-    sandbox.showRules(false);
+    check('按年级规则摘要写按年级', elements['rule-list'].innerHTML.indexOf('按年级 ¥150~180/时') >= 0,
+      elements['rule-list'].innerHTML.slice(0, 1200));
+    check('按年级规则卡片列出年级行',
+      elements['rule-list'].innerHTML.indexOf('class="rate-row" data-scope="rgrade"') >= 0
+      && elements['rule-list'].innerHTML.indexOf('value="180"') >= 0,
+      elements['rule-list'].innerHTML.slice(0, 1600));
+    check('小班卡片的每小时金额框收起',
+      elements['rule-list'].innerHTML.indexOf('id="rule-amount-wrap-rgrade" style="display:none"') >= 0,
+      elements['rule-list'].innerHTML.slice(0, 1200));
+    check('大班卡片显示每小时金额框',
+      elements['rule-list'].innerHTML.indexOf('id="rule-amount-wrap-rbig">') >= 0,
+      elements['rule-list'].innerHTML.slice(0, 1200));    sandbox.showRules(false);
     check('返回老师列表', elements['rules-view'].hidden === true && elements['teacher-view'].hidden === false);
 
     // 新建：勾固定 → 加价项禁用；取消 → 恢复
@@ -316,6 +370,58 @@ try {
     await sandbox.createRule();
     check('空名字不发请求', calls.fetches.length === before && elements['toast'].textContent.indexOf('先给规则起个名字') >= 0,
       elements['toast'].textContent);
+  }
+
+  // 6.1 小班课按年级设每小时课时费：加行、删行、带进请求体
+  {
+    const { sandbox, elements, calls } = loadHome(fixture);
+    const box = elements['new-rule-rate-rows'];
+    sandbox.showRules(true);
+    sandbox.refreshRateEmpty('new');
+    sandbox.syncRuleInputs('new');
+    check('小班课默认显示按年级区、收起金额框',
+      elements['new-rule-rates'].style.display === '' && elements['new-rule-amount-wrap'].style.display === 'none',
+      JSON.stringify([elements['new-rule-rates'].style, elements['new-rule-amount-wrap'].style]));
+
+    sandbox.addRateRow('new');
+    sandbox.addRateRow('new');
+    check('加行自动挑还没用过的年级', box._rows.length === 2 && box._rows[0].grade === '一年级' && box._rows[1].grade === '二年级',
+      JSON.stringify(box._rows.map((row) => row.grade)));
+    box._rows[0].grade = '初二';
+    box._rows[0].hourly = 150;
+    box._rows[1].grade = '初三';
+    box._rows[1].hourly = 180;
+    const read = sandbox.readRateRows('new');
+    check('读回填好的年级单价',
+      read.length === 2 && read[0].grade === '初二' && read[0].hourly === 150 && read[1].hourly === 180,
+      JSON.stringify(read));
+
+    elements['new-rule-name'].value = '小班按年级';
+    calls.nextRules = [{ id: 'rnew', name: '小班按年级', fixed: false, class_type: 'small', amount: 0,
+      rates: read, start_from: 2, extra_per_student: 0 }];
+    await sandbox.createRule();
+    await tick();
+    const createPost = calls.fetches.find((f) => f.body && f.body.action === 'create');
+    check('新建请求体带按年级单价', Boolean(createPost)
+      && createPost.body.rule.rates.length === 2
+      && createPost.body.rule.rates[0].grade === '初二'
+      && createPost.body.rule.rates[0].hourly === 150,
+      JSON.stringify(createPost && createPost.body));
+    check('新建后清空年级行', box._rows.length === 0, JSON.stringify(box._rows.length));
+
+    sandbox.addRateRow('new');
+    sandbox.removeRateRow({ parentNode: box._rows[0] });
+    check('删行能删掉', box._rows.length === 0, JSON.stringify(box._rows.length));
+
+    sandbox.setRuleType('new', 'big');
+    check('切到大班课收起按年级区、显示金额框',
+      elements['new-rule-rates'].style.display === 'none' && elements['new-rule-amount-wrap'].style.display === '',
+      JSON.stringify([elements['new-rule-rates'].style, elements['new-rule-amount-wrap'].style]));
+    check('大班课的说明文案跟着换', elements['new-rule-pay-hint'].textContent.indexOf('整班') >= 0,
+      elements['new-rule-pay-hint'].textContent);
+    sandbox.setRuleType('new', 'small');
+    check('切回小班课说明文案跟着换', elements['new-rule-pay-hint'].textContent.indexOf('按年级') >= 0,
+      elements['new-rule-pay-hint'].textContent);
   }
 
   // 7. 删除规则：弹确认框，提示还有几节课在用

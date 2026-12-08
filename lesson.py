@@ -417,6 +417,15 @@ ROSTER_FILE = "teachers.json"
 RULES_FILE = "pricing_rules.json"
 RULE_NAME_LIMIT = 24
 RULE_CLASS_TYPES = ("big", "small")
+# 规则里可以按年级单独设每小时单价（只有小班课用得到），年级用这套标准写法
+RULE_GRADE_OPTIONS = (
+    "一年级", "二年级", "三年级", "四年级", "五年级", "六年级",
+    "初一", "初二", "初三", "高一", "高二", "高三",
+)
+RULE_GRADE_CANON = {
+    "小一": "一年级", "小二": "二年级", "小三": "三年级",
+    "小四": "四年级", "小五": "五年级", "小六": "六年级",
+}
 TRASH_DIR = "trash"
 TEACHER_NAME_LIMIT = 24
 TEACHER_COLORS = ("#2f5597", "#c2410c", "#15803d", "#7c3aed", "#be185d", "#0f766e")
@@ -893,6 +902,38 @@ def _clean_rule_name(value) -> str:
     return text
 
 
+def _canonical_rule_grade(value) -> str:
+    text = normalize_grade(value)
+    text = RULE_GRADE_CANON.get(text, text)
+    if not text:
+        raise ValidationError("年级不能为空")
+    if text not in RULE_GRADE_OPTIONS:
+        raise ValidationError(f"规则里不认识的年级：{text}")
+    return text
+
+
+def normalize_rule_rates(value, rule_name: str) -> list[dict]:
+    """小班课的「按年级每小时单价」，只留填了金额的年级。"""
+    if isinstance(value, dict):
+        items = [{"grade": grade, "hourly": hourly} for grade, hourly in value.items()]
+    elif isinstance(value, (list, tuple)):
+        items = [item for item in value if isinstance(item, dict)]
+    else:
+        items = []
+    rates: list[dict] = []
+    seen: set[str] = set()
+    for item in items:
+        grade = _canonical_rule_grade(item.get("grade"))
+        if grade in seen:
+            raise ValidationError(f"「{rule_name}」里年级「{grade}」写了两遍")
+        seen.add(grade)
+        hourly = _to_number(item.get("hourly", 0), f"「{rule_name}」{grade}的每小时金额", 0)
+        if hourly > 0:
+            rates.append({"grade": grade, "hourly": hourly})
+    rates.sort(key=lambda row: RULE_GRADE_OPTIONS.index(row["grade"]))
+    return rates
+
+
 def normalize_rule(item, rule_id: str | None = None, taken: set[str] | None = None) -> dict:
     """校验一条规则；taken 是已占用的名字（重名直接报错）。"""
     if not isinstance(item, dict):
@@ -914,6 +955,7 @@ def normalize_rule(item, rule_id: str | None = None, taken: set[str] | None = No
         "fixed": _to_bool(item.get("fixed")),
         "class_type": class_type,
         "amount": _to_number(item.get("amount", 0), f"「{name}」的每小时金额", 0),
+        "rates": normalize_rule_rates(item.get("rates"), name),
         "start_from": _to_int(item.get("start_from", 2), f"「{name}」的起始人数", 1),
         "extra_per_student": _to_number(
             item.get("extra_per_student", 0), f"「{name}」的每人加价", 0
@@ -1006,6 +1048,20 @@ def find_tier(pricing: dict, grade: str) -> dict | None:
     return None
 
 
+def rule_grade_rate(rule: dict | None, grade) -> float:
+    """小班课规则里按年级填的每小时单价；没填就返回 0（回落到规则金额/年级段）。"""
+    if not rule or rule.get("class_type") != "small":
+        return 0.0
+    target = normalize_grade(grade)
+    target = RULE_GRADE_CANON.get(target, target)
+    if not target:
+        return 0.0
+    for item in rule.get("rates") or []:
+        if str(item.get("grade")) == target:
+            return float(item.get("hourly") or 0)
+    return 0.0
+
+
 def compute_price(record: dict, pricing: dict | None = None) -> dict:
     """按当前规则现算一节课的费用，不落库。"""
     pricing = pricing or empty_pricing()
@@ -1025,6 +1081,7 @@ def compute_price(record: dict, pricing: dict | None = None) -> dict:
         "total": None,
         "reason": "",
         "rule": None,
+        "rule_rate": 0.0,
         "headcount": 0,
         "rule_missing": False,
     }
@@ -1037,6 +1094,7 @@ def compute_price(record: dict, pricing: dict | None = None) -> dict:
     elif not count:
         count = 1
     overridden_hourly = 0.0
+    rule_rate = 0.0
     if rule is not None:
         result["rule"] = {
             "id": rule["id"],
@@ -1044,14 +1102,18 @@ def compute_price(record: dict, pricing: dict | None = None) -> dict:
             "fixed": bool(rule["fixed"]),
             "class_type": rule["class_type"],
             "amount": float(rule.get("amount") or 0),
+            "rates": list(rule.get("rates") or []),
         }
-        overridden_hourly = float(rule.get("amount") or 0)
+        # 小班课优先用「这个年级」的每小时单价，其次用规则里统一的每小时金额
+        rule_rate = rule_grade_rate(rule, grade)
+        overridden_hourly = rule_rate if rule_rate > 0 else float(rule.get("amount") or 0)
+        result["rule_rate"] = rule_rate
 
     # 规则里填的金额是「每小时多少钱」：替换年级段单价，时长照算。
     tier = find_tier(pricing, grade) if grade else None
     if overridden_hourly > 0:
         hourly = overridden_hourly
-        result["tier"] = tier["name"] if tier else "规则单价"
+        result["tier"] = "规则单价" if rule_rate > 0 else (tier["name"] if tier else "规则单价")
         result["hourly"] = hourly
     else:
         if not grade:
@@ -1063,7 +1125,10 @@ def compute_price(record: dict, pricing: dict | None = None) -> dict:
         result["tier"] = tier["name"]
         result["hourly"] = tier["hourly"]
         if tier["hourly"] <= 0:
-            result["reason"] = "未设置单价"
+            if rule is not None and rule["class_type"] == "small" and rule.get("rates"):
+                result["reason"] = f"规则没设{grade}的单价"
+            else:
+                result["reason"] = "未设置单价"
             return result
         hourly = tier["hourly"]
 
@@ -3201,21 +3266,54 @@ function ruleById(id) {
   }
   return null;
 }
+function ruleRateFor(rule, grade) {
+  // 小班课规则里按年级填的每小时单价；没填返回 0（回落到规则金额 / 年级段）
+  if (!rule || rule.class_type !== 'small') return 0;
+  const target = String(grade || '').trim();
+  if (!target) return 0;
+  const list = rule.rates || [];
+  for (let i = 0; i < list.length; i++) {
+    if (String(list[i].grade) === target) return Number(list[i].hourly) || 0;
+  }
+  return 0;
+}
+function ruleRateRangeText(rates) {
+  const list = (rates || []).filter(function (row) { return Number(row.hourly) > 0; });
+  if (!list.length) return '';
+  if (list.length === 1) {
+    return '按年级 ' + list[0].grade + ' ¥' + Number(list[0].hourly).toLocaleString('zh-CN') + '/时';
+  }
+  const values = list.map(function (row) { return Number(row.hourly); });
+  const min = Math.min.apply(null, values);
+  const max = Math.max.apply(null, values);
+  return '按年级 ¥' + min.toLocaleString('zh-CN') +
+    (max > min ? '~' + max.toLocaleString('zh-CN') : '') + '/时';
+}
 function ruleShortText(rule) {
   if (!rule) return '';
   const parts = [rule.name];
-  const amount = Number(rule.amount) || 0;
-  if (amount > 0) parts.push('¥' + amount.toLocaleString('zh-CN') + '/时');
+  const rates = (rule.class_type === 'small' && rule.rates) || [];
+  if (rates.length) parts.push(ruleRateRangeText(rates));
+  else if (Number(rule.amount) > 0) parts.push('¥' + Number(rule.amount).toLocaleString('zh-CN') + '/时');
   if (rule.class_type === 'big') parts.push('大班');
   if (rule.fixed) parts.push('固定');
   return parts.join(' · ');
 }
 function ruleHintText(rule) {
   if (!rule) return '';
-  if (Number(rule.amount) > 0) return '每小时 ¥' + Number(rule.amount).toLocaleString('zh-CN') + '（时长照算）';
-  if (rule.fixed) return '固定课时费：单价 × 时长';
-  if (rule.class_type === 'big') return '大班课：整班按 1 组算';
-  return '第 ' + rule.start_from + ' 人起，每多 1 人加 ¥' + (Number(rule.extra_per_student) || 0);
+  const parts = [];
+  const rates = (rule.class_type === 'small' && rule.rates) || [];
+  if (rates.length) {
+    parts.push('按年级：' + rates.map(function (row) {
+      return row.grade + ' ¥' + Number(row.hourly).toLocaleString('zh-CN');
+    }).join('、'));
+  } else if (Number(rule.amount) > 0) {
+    parts.push('每小时 ¥' + Number(rule.amount).toLocaleString('zh-CN') + '（时长照算）');
+  }
+  if (rule.class_type === 'big') parts.push('大班课：整班按 1 组算');
+  else if (rule.fixed) parts.push('固定：不按人头加价');
+  else parts.push('第 ' + rule.start_from + ' 人起，每多 1 人加 ¥' + (Number(rule.extra_per_student) || 0));
+  return parts.join('；');
 }
 function recordsAllBigClass(recs) {
   if (!recs || !recs.length) return false;
@@ -3258,8 +3356,9 @@ function priceBreakdown(record, tier, rulesList) {
   let count = ((record && record.students) || []).length;
   if (rule && rule.class_type === 'big') count = 1;
   if (!count) count = 1;
-  // 规则里的金额是「每小时多少钱」：替换年级段单价，时长照算
-  const hourlyOverride = rule ? (Number(rule.amount) || 0) : 0;
+  // 规则里的金额是「每小时多少钱」：小班课优先用规则里这个年级的单价，再退到统一金额
+  const ruleRate = ruleRateFor(rule, (record && record.grade) || '');
+  const hourlyOverride = ruleRate > 0 ? ruleRate : (rule ? (Number(rule.amount) || 0) : 0);
   const hourly = hourlyOverride > 0 ? hourlyOverride : (tier ? Number(tier.hourly) || 0 : 0);
   if (!(hourly > 0)) {
     return { tier: tier ? tier.name : '', base: 0, extra: 0, extraCount: 0, headcount: count, total: null, rule: rule, ruleMissing: false };
@@ -3279,7 +3378,7 @@ function priceBreakdown(record, tier, rulesList) {
   const base = Math.round(hourly * mins / 60 * 100) / 100;
   const extra = Math.round(extraCount * perExtra * 100) / 100;
   return {
-    tier: tier ? tier.name : '规则单价',
+    tier: hourlyOverride > 0 && ruleRate > 0 ? '规则单价' : (tier ? tier.name : '规则单价'),
     base: base,
     extra: extra,
     extraCount: extraCount,
@@ -3293,11 +3392,16 @@ function priceOf(r) {
   const rule = ruleById(r.rule);
   const grade = String(r.grade || '').trim();
   const tier = grade ? tierForGrade(grade) : null;
-  // 规则写了每小时金额：不用年级段单价（年级有就照常显示）
-  if (rule && Number(rule.amount) > 0) return priceBreakdown(r, tier, RULES);
+  // 规则写了每小时金额（或这个年级的单价）：不用年级段单价（年级有就照常显示）
+  if (rule && (Number(rule.amount) > 0 || ruleRateFor(rule, grade) > 0)) return priceBreakdown(r, tier, RULES);
   if (!grade) return { reason: '缺少年级', total: null };
   if (!tier) return { reason: '年级未归类', total: null };
-  if (!(Number(tier.hourly) > 0)) return { reason: '未设置单价', tier: tier.name, total: null };
+  if (!(Number(tier.hourly) > 0)) {
+    if (rule && rule.class_type === 'small' && (rule.rates || []).length) {
+      return { reason: '规则没设' + grade + '的单价', tier: tier.name, total: null };
+    }
+    return { reason: '未设置单价', tier: tier.name, total: null };
+  }
   return priceBreakdown(r, tier, RULES);
 }
 function findRecordById(id) {
@@ -4896,7 +5000,7 @@ HOME_TEMPLATE = r"""<!doctype html>
   .rules-lead { color:var(--muted); font-size:12.5px; line-height:1.9; margin:0 0 16px; max-width:920px; }
   .rule-new { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:16px 18px; margin-bottom:18px; box-shadow:0 1px 2px rgba(15,23,42,.04); }
   .rule-new h3 { margin:0 0 14px; font-size:14px; }
-  .rule-grid { display:grid; grid-template-columns:minmax(200px,1.6fr) minmax(150px,1fr) minmax(140px,.9fr) minmax(120px,.7fr); gap:12px 14px; align-items:end; }
+  .rule-grid { display:grid; grid-template-columns:minmax(220px,1.6fr) minmax(160px,1fr) minmax(130px,.7fr); gap:12px 14px; align-items:end; }
   .field { display:flex; flex-direction:column; gap:6px; min-width:0; }
   .field > span { color:var(--muted); font-size:12px; }
   .field input[type=text], .field input[type=number], .field select { width:100%; padding:8px 11px; border:1px solid var(--line); border-radius:8px; font:inherit; color:var(--ink); background:#fff; }
@@ -4912,6 +5016,21 @@ HOME_TEMPLATE = r"""<!doctype html>
   .check-field { display:flex; align-items:center; gap:8px; font-size:13px; padding:9px 0; cursor:pointer; }
   .rule-form-actions { display:flex; justify-content:flex-end; margin-top:14px; }
   .rule-form-actions .btn { min-width:110px; }
+  /* 课时费怎么算：大班写一个每小时金额，小班按年级逐个填 */
+  .pay-panel { grid-column:1 / -1; border:1px solid var(--line); border-radius:12px; padding:12px 14px 14px; background:#fbfcfe; display:flex; flex-direction:column; gap:10px; }
+  .pay-head { display:flex; align-items:baseline; gap:10px; flex-wrap:wrap; }
+  .pay-head b { font-size:12.5px; color:var(--ink); font-weight:600; }
+  .pay-head .field-hint { flex:1 1 260px; min-width:200px; }
+  .pay-panel .field { max-width:300px; }
+  .rate-rows { display:flex; flex-direction:column; gap:8px; }
+  .rate-row { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+  .rate-row select { width:118px; padding:7px 9px; border:1px solid var(--line); border-radius:8px; font:inherit; color:var(--ink); background:#fff; }
+  .rate-row input { width:118px; padding:7px 9px; border:1px solid var(--line); border-radius:8px; font:inherit; color:var(--ink); text-align:center; }
+  .rate-row .rate-unit { color:var(--muted); font-size:12px; }
+  .rate-row .rate-del { border:1px solid transparent; background:transparent; color:#9aa3b2; width:28px; height:28px; border-radius:8px; cursor:pointer; font:inherit; font-size:15px; line-height:1; }
+  .rate-row .rate-del:hover { color:#b91c1c; border-color:#f3c7c7; background:#fff; }
+  .rate-add { align-self:flex-start; }
+  .rate-empty { color:var(--muted); font-size:12px; line-height:1.7; }
   .rules-view input:focus, .rules-view select:focus { outline:none; border-color:var(--accent); box-shadow:0 0 0 3px rgba(47,85,151,.12); }
   .rule-list { display:flex; flex-direction:column; gap:14px; }
   .rule-card { position:relative; background:var(--card); border:1px solid var(--line); border-radius:14px; padding:16px 18px 14px; display:flex; flex-direction:column; gap:12px; transition:box-shadow .16s ease; }
@@ -4948,17 +5067,15 @@ HOME_TEMPLATE = r"""<!doctype html>
   <section class="rules-view" id="rules-view" hidden>
     <div class="rules-head"><h2>课时费规则</h2><span class="chip" id="rules-count">0 条</span></div>
     <p class="rules-lead">
-      规则决定「这节课按什么算钱」，所有老师共用；每小时单价仍在每位老师的「年级单价」页里按年级段设置。<br>
-      填了「每小时金额」就用它代替年级段单价（时长照算，不用再选年级段）；没填才按年级段单价 × 时长。勾「固定」或选「大班课」都不按人头加价。
+      规则决定「这节课按什么算钱」，所有老师共用。<br>
+      小班课可以按年级逐个填每小时课时费（没填的年级回落到这位老师「年级单价」页的段单价）；大班课填一个整班每小时金额。<br>
+      勾「固定」或选「大班课」都不按人头加价；否则从第几个人起、每多一人加多少钱，按规则里填的算。
     </p>
     <div class="rule-new">
       <h3>新建规则</h3>
       <div class="rule-grid">
         <label class="field"><span>规则名</span>
-          <input type="text" id="new-rule-name" placeholder="例如：大班笔试" maxlength="24" autocomplete="off">
-        </label>
-        <label class="field"><span>每小时金额（元，可空）</span>
-          <input type="number" min="0" step="0.01" id="new-rule-amount" placeholder="留空 = 用年级段单价" oninput="syncRuleInputs('new')">
+          <input type="text" id="new-rule-name" placeholder="例如：初二初三小班" maxlength="24" autocomplete="off">
         </label>
         <div class="field"><span>班型</span>
           <div class="seg" id="new-rule-type" data-value="small">
@@ -4968,7 +5085,19 @@ HOME_TEMPLATE = r"""<!doctype html>
           <span class="field-hint" id="new-rule-type-hint">学生栏记学生名字</span>
         </div>
         <label class="check-field"><input type="checkbox" id="new-rule-fixed" onchange="syncRuleInputs('new')"> 课时费固定</label>
-        <div class="field" style="grid-column:span 2">
+        <div class="pay-panel">
+          <div class="pay-head"><b>课时费怎么算</b>
+            <span class="field-hint" id="new-rule-pay-hint">小班课按年级填每小时课时费；没填的年级回落到「年级单价」页的段单价</span>
+          </div>
+          <div class="field" id="new-rule-amount-wrap" style="display:none"><span>每小时金额（元，可空）</span>
+            <input type="number" min="0" step="0.01" id="new-rule-amount" placeholder="留空 = 用年级段单价" oninput="syncRuleInputs('new')">
+          </div>
+          <div class="rate-editor" id="new-rule-rates">
+            <div class="rate-rows" id="new-rule-rate-rows"></div>
+            <button type="button" class="btn ghost rate-add" onclick="addRateRow('new')">＋ 添加年级</button>
+          </div>
+        </div>
+        <div class="field" style="grid-column:1/-1">
           <span>人头加价（勾了固定或选大班课时不用）</span>
           <span class="nums">从第 <input type="number" min="1" step="1" id="new-rule-from" value="2"> 人起，每多 1 人加
             <input type="number" min="0" step="1" id="new-rule-extra" value="0"> 元</span>
@@ -5221,10 +5350,26 @@ function ruleUsage(id) {
 function ruleTypeText(rule) {
   return RULE_TYPE_TEXT[rule && rule.class_type] || '小班课';
 }
+// 小班课可选的年级（和后端 RULE_GRADE_OPTIONS 一致）
+const RULE_GRADES = ['一年级', '二年级', '三年级', '四年级', '五年级', '六年级', '初一', '初二', '初三', '高一', '高二', '高三'];
+function rateRangeText(rates) {
+  const list = (rates || []).filter(function (row) { return Number(row.hourly) > 0; });
+  if (!list.length) return '';
+  if (list.length === 1) {
+    return '按年级 ' + list[0].grade + ' ¥' + Number(list[0].hourly).toLocaleString('zh-CN') + '/时';
+  }
+  const values = list.map(function (row) { return Number(row.hourly); });
+  const min = Math.min.apply(null, values);
+  const max = Math.max.apply(null, values);
+  return '按年级 ¥' + min.toLocaleString('zh-CN') +
+    (max > min ? '~' + max.toLocaleString('zh-CN') : '') + '/时';
+}
 function ruleSummary(rule) {
   const parts = [String((rule && rule.name) || '')];
   const amount = Number(rule && rule.amount) || 0;
-  if (amount > 0) parts.push('¥' + amount.toLocaleString('zh-CN') + '/时');
+  const rates = (rule && rule.rates) || [];
+  if (rule && rule.class_type !== 'big' && rates.length) parts.push(rateRangeText(rates));
+  else if (amount > 0) parts.push('¥' + amount.toLocaleString('zh-CN') + '/时');
   if (rule && rule.class_type === 'big') parts.push('大班');
   if (rule && rule.fixed) parts.push('固定');
   return parts.join(' · ');
@@ -5237,6 +5382,102 @@ function ruleTypeValue(scope) {
   if (!box || typeof box.getAttribute !== 'function') return 'small';
   const value = box.getAttribute('data-value');
   return value === 'big' ? 'big' : 'small';
+}
+// ── 小班课的「按年级每小时课时费」编辑器 ──
+function gradeOptionsHtml(selected) {
+  return RULE_GRADES.map(function (grade) {
+    return '<option value="' + esc(grade) + '"' + (grade === selected ? ' selected' : '') + '>' +
+      esc(grade) + '</option>';
+  }).join('');
+}
+function rateRowHtml(scope, grade, hourly) {
+  return '<div class="rate-row" data-scope="' + esc(scope) + '">' +
+    '<select class="rate-grade" aria-label="年级">' + gradeOptionsHtml(grade) + '</select>' +
+    '<input class="rate-hourly" type="number" min="0" step="0.01" placeholder="每小时" value="' +
+      (Number(hourly) > 0 ? esc(hourly) : '') + '">' +
+    '<span class="rate-unit">元/时</span>' +
+    '<button type="button" class="rate-del" title="删掉这个年级" onclick="removeRateRow(this)">×</button>' +
+  '</div>';
+}
+function rateRowsBox(scope) {
+  return document.getElementById(ruleFieldId(scope, 'rate-rows'));
+}
+function readRateRows(scope) {
+  const box = rateRowsBox(scope);
+  if (!box || typeof box.querySelectorAll !== 'function') return [];
+  const rows = box.querySelectorAll('.rate-row');
+  const out = [];
+  Array.prototype.forEach.call(rows, function (row) {
+    const gradeEl = row.querySelector('.rate-grade');
+    const hourlyEl = row.querySelector('.rate-hourly');
+    const grade = gradeEl ? String(gradeEl.value || '') : '';
+    if (!grade) return;
+    out.push({ grade: grade, hourly: Number((hourlyEl && hourlyEl.value) || 0) || 0 });
+  });
+  return out;
+}
+function refreshRateEmpty(scope) {
+  const box = rateRowsBox(scope);
+  if (!box || typeof box.querySelectorAll !== 'function') return;
+  const has = box.querySelectorAll('.rate-row').length > 0;
+  const empty = box.querySelector('.rate-empty');
+  if (has) {
+    if (empty) box.removeChild(empty);
+    return;
+  }
+  if (empty) return;
+  box.insertAdjacentHTML('beforeend',
+    '<div class="rate-empty">还没加年级：点下面「＋ 添加年级」，每个年级填一个每小时课时费</div>');
+}
+function addRateRow(scope, grade, hourly) {
+  const box = rateRowsBox(scope);
+  if (!box) return null;
+  const used = readRateRows(scope).map(function (row) { return row.grade; });
+  let target = String(grade || '');
+  if (!target) {
+    for (let i = 0; i < RULE_GRADES.length; i++) {
+      if (used.indexOf(RULE_GRADES[i]) === -1) { target = RULE_GRADES[i]; break; }
+    }
+  }
+  if (!target) target = RULE_GRADES[0];
+  box.insertAdjacentHTML('beforeend', rateRowHtml(scope, target, hourly));
+  refreshRateEmpty(scope);
+  const rows = box.querySelectorAll('.rate-row');
+  const last = rows[rows.length - 1];
+  const input = last && last.querySelector('.rate-hourly');
+  if (input && input.focus) input.focus();
+  return last || null;
+}
+function removeRateRow(button) {
+  const row = button && button.parentNode;
+  const box = row && row.parentNode;
+  if (!row || !box || !box.removeChild) return null;
+  const scope = row.getAttribute('data-scope') || 'new';
+  box.removeChild(row);
+  refreshRateEmpty(scope);
+  syncRuleInputs(scope);
+  return null;
+}
+// 大班课写一个每小时金额；小班课按年级逐个填
+function syncRuleInputs(scope) {
+  const fixedEl = document.getElementById(ruleFieldId(scope, 'fixed'));
+  const fixed = !!(fixedEl && fixedEl.checked);
+  const big = ruleTypeValue(scope) === 'big';
+  const lock = fixed || big;
+  const from = document.getElementById(ruleFieldId(scope, 'from'));
+  const extra = document.getElementById(ruleFieldId(scope, 'extra'));
+  if (from) from.disabled = lock;
+  if (extra) extra.disabled = lock;
+  const amountWrap = document.getElementById(ruleFieldId(scope, 'amount-wrap'));
+  if (amountWrap && amountWrap.style) amountWrap.style.display = big ? '' : 'none';
+  const rateBox = document.getElementById(ruleFieldId(scope, 'rates'));
+  if (rateBox && rateBox.style) rateBox.style.display = big ? 'none' : '';
+  const payHint = document.getElementById(ruleFieldId(scope, 'pay-hint'));
+  if (payHint) {
+    payHint.textContent = big
+      ? '大班课写整班的每小时金额；留空就按「年级单价」页的段单价'
+      : '小班课按年级填每小时课时费；没填的年级回落到「年级单价」页的段单价';
+  }
 }
 function setRuleType(scope, value) {
   const type = value === 'big' ? 'big' : 'small';
@@ -5266,16 +5507,6 @@ function ruleTypeSegHtml(scope, current) {
     (big ? '整班 1 组算，学生栏写笔试/面试这类内容' : '学生栏记学生名字，人多按人头加价') + '</span>';
 }
 // 固定 / 大班课 → 都不按人头加价，两个输入框灰掉
-function syncRuleInputs(scope) {
-  const fixedEl = document.getElementById(ruleFieldId(scope, 'fixed'));
-  const fixed = !!(fixedEl && fixedEl.checked);
-  const big = ruleTypeValue(scope) === 'big';
-  const lock = fixed || big;
-  const from = document.getElementById(ruleFieldId(scope, 'from'));
-  const extra = document.getElementById(ruleFieldId(scope, 'extra'));
-  if (from) from.disabled = lock;
-  if (extra) extra.disabled = lock;
-}
 function ruleCardHtml(rule) {
   const id = esc(rule.id);
   const fixed = !!rule.fixed;
@@ -5284,19 +5515,32 @@ function ruleCardHtml(rule) {
   const lock = fixed || big;
   const used = ruleUsage(rule.id);
   const usedHtml = used ? '使用中：<b>' + used + '</b> 节课' : '还没被使用';
+  const rates = (rule.rates || []).filter(function (row) { return Number(row.hourly) > 0; });
+  const rateRows = rates.map(function (row) { return rateRowHtml(id, row.grade, row.hourly); }).join('');
   return '<article class="rule-card" data-id="' + id + '">' +
     '<div class="rule-grid">' +
       '<label class="field"><span>规则名</span>' +
         '<input type="text" id="rule-name-' + id + '" value="' + esc(rule.name) + '" maxlength="24" autocomplete="off">' +
       '</label>' +
-      '<label class="field"><span>每小时金额（元，可空）</span>' +
-        '<input type="number" min="0" step="0.01" id="rule-amount-' + id + '" value="' + (amount ? esc(amount) : '') +
-          '" placeholder="留空 = 用年级段单价" oninput="syncRuleInputs(\'' + id + '\')">' +
-      '</label>' +
       '<div class="field"><span>班型</span>' + ruleTypeSegHtml(id, rule.class_type) + '</div>' +
       '<label class="check-field"><input type="checkbox" id="rule-fixed-' + id + '"' + (fixed ? ' checked' : '') +
         ' onchange="syncRuleInputs(\'' + id + '\')"> 课时费固定</label>' +
-      '<div class="field" style="grid-column:span 2"><span>人头加价</span><span class="nums">' +
+      '<div class="pay-panel">' +
+        '<div class="pay-head"><b>课时费怎么算</b>' +
+          '<span class="field-hint" id="rule-pay-hint-' + id + '">' +
+            (big ? '大班课写整班的每小时金额；留空就按「年级单价」页的段单价'
+                 : '小班课按年级填每小时课时费；没填的年级回落到「年级单价」页的段单价') +
+          '</span></div>' +
+        '<div class="field" id="rule-amount-wrap-' + id + '"' + (big ? '' : ' style="display:none"') + '>' +
+          '<span>每小时金额（元，可空）</span>' +
+          '<input type="number" min="0" step="0.01" id="rule-amount-' + id + '" value="' + (amount ? esc(amount) : '') +
+            '" placeholder="留空 = 用年级段单价" oninput="syncRuleInputs(\'' + id + '\')"></div>' +
+        '<div class="rate-editor" id="rule-rates-' + id + '"' + (big ? ' style="display:none"' : '') + '>' +
+          '<div class="rate-rows" id="rule-rate-rows-' + id + '">' + rateRows + '</div>' +
+          '<button type="button" class="btn ghost rate-add" onclick="addRateRow(\'' + id + '\')">＋ 添加年级</button>' +
+        '</div>' +
+      '</div>' +
+      '<div class="field" style="grid-column:1/-1"><span>人头加价</span><span class="nums">' +
         '从第 <input type="number" min="1" step="1" id="rule-from-' + id + '" value="' + esc(rule.start_from) + '"' +
           (lock ? ' disabled' : '') + '> 人起，每多 1 人加 ' +
         '<input type="number" min="0" step="1" id="rule-extra-' + id + '" value="' + esc(rule.extra_per_student) + '"' +
@@ -5327,6 +5571,11 @@ function renderRulesView() {
     return;
   }
   list.innerHTML = rulesState.rules.map(ruleCardHtml).join('');
+  (rulesState.rules || []).forEach(function (rule) {
+    const id = String(rule.id);
+    refreshRateEmpty(id);
+    syncRuleInputs(id);
+  });
 }
 function showRules(show) {
   const teacherView = document.getElementById('teacher-view');
@@ -5376,6 +5625,7 @@ function ruleFromInputs(scope) {
     fixed: !!(fixedBox && fixedBox.checked),
     class_type: ruleTypeValue(scope),
     amount: Number((amountBox && amountBox.value) || 0) || 0,
+    rates: readRateRows(scope).filter(function (row) { return row.hourly > 0; }),
     start_from: Number((fromBox && fromBox.value) || 1) || 1,
     extra_per_student: Number((extraBox && extraBox.value) || 0) || 0
   };
@@ -5387,7 +5637,11 @@ function createRule() {
     const nameInput = document.getElementById('new-rule-name');
     const amountInput = document.getElementById('new-rule-amount');
     if (nameInput) nameInput.value = '';
-    if (amountInput) { amountInput.value = ''; syncRuleInputs('new'); }
+    if (amountInput) amountInput.value = '';
+    const rowsBox = rateRowsBox('new');
+    if (rowsBox) rowsBox.innerHTML = '';
+    refreshRateEmpty('new');
+    syncRuleInputs('new');
     showToast(data.message || '已添加规则');
   });
 }
@@ -5442,6 +5696,7 @@ renderRulesView();
   if (newRuleType && newRuleType.addEventListener) newRuleType.addEventListener('change', function () { syncRuleInputs('new'); });
   const newRuleAmount = document.getElementById('new-rule-amount');
   if (newRuleAmount && newRuleAmount.addEventListener) newRuleAmount.addEventListener('input', function () { syncRuleInputs('new'); });
+  refreshRateEmpty('new');
   syncRuleInputs('new');
   const dialogOk = document.getElementById('dialog-ok');
   if (dialogOk && dialogOk.addEventListener) dialogOk.addEventListener('click', function () { dialogConfirm(); });

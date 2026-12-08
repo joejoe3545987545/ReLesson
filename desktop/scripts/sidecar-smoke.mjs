@@ -147,6 +147,40 @@ try {
     amountDayBody.ok && amountPrice.total === 260,
     JSON.stringify(amountPrice).slice(0, 200),
   );
+
+  // 小班课按年级设每小时课时费：这节初二是 1 小时 → 150
+  const gradedRuleRes = await fetch(`${handle.baseUrl}/api/pricing-rules`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      action: "create",
+      rule: {
+        name: "小班按年级",
+        class_type: "small",
+        fixed: true,
+        rates: [{ grade: "初二", hourly: 150 }, { grade: "初三", hourly: 180 }],
+      },
+    }),
+  });
+  const gradedRuleBody = await gradedRuleRes.json();
+  const gradedRule = (gradedRuleBody.rules || []).find((r) => r.name === "小班按年级") || {};
+  check(
+    "新建按年级单价规则",
+    gradedRuleRes.ok && (gradedRule.rates || []).length === 2 && gradedRule.rates[0].hourly === 150,
+    JSON.stringify(gradedRuleBody).slice(0, 240),
+  );
+  const gradedDayRes = await fetch(`${handle.baseUrl}/api/lessons`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ action: "set_day_rule", date: "2026-11-26", rule: gradedRule.id }),
+  });
+  const gradedDayBody = await gradedDayRes.json();
+  const gradedPrice = (gradedDayBody.prices || {})[Object.keys(gradedDayBody.prices || {})[0]] || {};
+  check(
+    "按年级单价算课时费",
+    gradedDayBody.ok && gradedPrice.hourly === 150 && gradedPrice.total === 150,
+    JSON.stringify(gradedPrice).slice(0, 240),
+  );
   const lessonsFile = path.join(tmp, "data", "lessons.json");
   check("数据已落盘", existsSync(lessonsFile));
   if (existsSync(lessonsFile)) {
@@ -154,7 +188,7 @@ try {
     check("记录条数", (payload.records || []).length === 2, String((payload.records || []).length));
     check(
       "规则写在记录里",
-      (payload.records || []).some((rec) => rec.rule === amountRule.id),
+      (payload.records || []).some((rec) => rec.rule === gradedRule.id),
       JSON.stringify((payload.records || []).map((rec) => rec.rule)),
     );
   }

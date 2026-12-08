@@ -316,7 +316,7 @@ def run() -> bool:
         small_rule = rule_data["rules"][1]
         amount_rule = rule_data["rules"][2]
         rule_pricing = lesson.normalize_pricing({"tiers": [
-            {"id": "junior", "grades": ["初二"], "hourly": 100, "group": {"start_from": 2, "extra_per_student": 0}}
+            {"id": "junior", "grades": ["初二", "初三"], "hourly": 100, "group": {"start_from": 2, "extra_per_student": 0}}
         ]})
         rule_pricing["rules"] = rule_data["rules"]
         three = {"id": "L1", "date": "2026-11-26", "start": "14:00", "end": "16:00",
@@ -347,6 +347,33 @@ def run() -> bool:
         )
         check("填了规则金额没年级也能算", amount_no_grade["total"] == 600.0 and not amount_no_grade["reason"],
               str(amount_no_grade))
+        # 小班课按年级设每小时课时费：有就用，没有就回落到年级段单价
+        graded = lesson.normalize_rule({"name": "小班按年级", "class_type": "small",
+                                        "rates": [{"grade": "初二", "hourly": 150},
+                                                  {"grade": "小六", "hourly": 90},
+                                                  {"grade": "初三", "hourly": 0}]})
+        check("按年级单价按年级顺序归一化", [r["grade"] for r in graded["rates"]] == ["六年级", "初二"],
+              str(graded["rates"]))
+        check("金额为 0 的年级不落库", len(graded["rates"]) == 2, str(graded["rates"]))
+        check("拒绝重复年级", raises(lambda: lesson.normalize_rule({"name": "重复", "rates": [
+            {"grade": "初一", "hourly": 100}, {"grade": "初一", "hourly": 120}]}), lesson.ValidationError))
+        check("拒绝不认识的年级", raises(lambda: lesson.normalize_rule({"name": "怪年级", "rates": [
+            {"grade": "大学", "hourly": 100}]}), lesson.ValidationError))
+        rule_pricing["rules"] = rule_data["rules"] + [graded]
+        graded_price = lesson.compute_price({**three, "rule": graded["id"]}, rule_pricing)
+        check("小班按年级取每小时单价", graded_price["total"] == 300.0 and graded_price["hourly"] == 150.0,
+              str(graded_price))
+        check("按年级单价的单价来源", graded_price["tier"] == "规则单价", str(graded_price["tier"]))
+        graded_other = lesson.compute_price({**three, "rule": graded["id"], "grade": "初三"}, rule_pricing)
+        check("没设的年级回落到年级段", graded_other["total"] == 200.0 and graded_other["hourly"] == 100.0,
+              str(graded_other))
+        graded_fixed = lesson.normalize_rule({"name": "小班按年级固定", "class_type": "small", "fixed": True,
+                                              "rates": [{"grade": "初二", "hourly": 150}]})
+        rule_pricing["rules"] = rule_data["rules"] + [graded, graded_fixed]
+        graded_fixed_price = lesson.compute_price({**three, "rule": graded_fixed["id"]}, rule_pricing)
+        check("按年级单价 + 固定不加人头费", graded_fixed_price["total"] == 300.0 and graded_fixed_price["extra"] == 0.0,
+              str(graded_fixed_price))
+        rule_pricing["rules"] = rule_data["rules"]
         rule_pricing["rules"] = rule_data["rules"]
         missing_price = lesson.compute_price({**three, "rule": "r-gone"}, rule_pricing)
         check("规则删了回退年级段", missing_price["total"] == 200.0 and missing_price["rule_missing"] is True,
@@ -942,6 +969,14 @@ def run() -> bool:
             check("规则接口：重名报错", status == 400 and not json.loads(body)["ok"], body[:120])
             status, body = http_get("/api/pricing-rules", {"X-ReLesson-Token": "t0k"})
             check("规则接口：列表", status == 200 and len(json.loads(body)["rules"]) == 1, body[:120])
+            status, body = http_post("/api/pricing-rules", {"action": "create", "rule": {
+                "name": "小班按年级", "class_type": "small", "fixed": True,
+                "rates": [{"grade": "初二", "hourly": 150}]}}, {"X-ReLesson-Token": "t0k"})
+            graded_body = json.loads(body)
+            check("规则接口：按年级每小时单价",
+                  status == 200 and graded_body["rules"][1]["rates"] == [{"grade": "初二", "hourly": 150.0}],
+                  body[:160])
+            graded_id = graded_body["rules"][1]["id"]
 
             status, body = http_post("/api/tool", {"name": "add_lesson_text", "arguments": {
                 "text": "11月26号下午2点到4点 数学 张三 初二"}}, {"X-ReLesson-Token": "t0k"})
@@ -958,9 +993,17 @@ def run() -> bool:
                                                       "rule": rule_id}, {"X-ReLesson-Token": "t0k"})
             check("课时接口：整天换规则", status == 200 and json.loads(body)["count"] >= 1, body[:160])
             status, body = http_post("/api/lessons", {"action": "set_rule", "id": record_id,
+                                                      "rule": graded_id}, {"X-ReLesson-Token": "t0k"})
+            graded_set = json.loads(body)
+            check("课时接口：按年级单价算钱",
+                  status == 200 and graded_set["prices"][record_id]["hourly"] == 150.0
+                  and graded_set["prices"][record_id]["total"] == 300.0, body[:200])
+            status, body = http_post("/api/lessons", {"action": "set_rule", "id": record_id,
                                                       "rule": "nope"}, {"X-ReLesson-Token": "t0k"})
             check("课时接口：未知规则报错", status == 400, body[:120])
             status, body = http_post("/api/pricing-rules", {"action": "delete", "id": rule_id},
+                                     {"X-ReLesson-Token": "t0k"})
+            status, body = http_post("/api/pricing-rules", {"action": "delete", "id": graded_id},
                                      {"X-ReLesson-Token": "t0k"})
             check("规则接口：删除", status == 200 and json.loads(body)["rules"] == [], body[:120])
         finally:
