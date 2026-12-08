@@ -1,0 +1,163 @@
+// 课时费规则（命名规则库）的回归测试：算价、规则下拉、当天规则条、大班课列名。
+// 用法：node lesson-tracker/tests/lesson_rule_dom_test.mjs
+// 需要先用 lesson.py gallery 生成总览页（RE_LESSON_GALLERY 可指定）。
+import { readFileSync } from 'node:fs';
+import { createContext, runInContext } from 'node:vm';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const here = dirname(fileURLToPath(import.meta.url));
+const gallery = process.env.RE_LESSON_GALLERY || join(here, '..', '..', '课时表总览.html');
+
+let passed = 0;
+const failures = [];
+function check(name, ok, detail) {
+  if (ok) { passed += 1; console.log('  ok   ' + name); }
+  else { failures.push(name + (detail ? ' → ' + detail : '')); console.log('  FAIL ' + name + (detail ? ' → ' + detail : '')); }
+}
+const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+const RULES = [
+  { id: 'rbig', name: '大班笔试', fixed: true, class_type: 'big', start_from: 2, extra_per_student: 0 },
+  { id: 'rsmall', name: '小班加价', fixed: false, class_type: 'small', start_from: 2, extra_per_student: 50 },
+  { id: 'rbigopen', name: '大班不固定', fixed: false, class_type: 'big', start_from: 2, extra_per_student: 30 }
+];
+const TIER = { id: 'junior', name: '初中', grades: ['初二'], hourly: 100, group: { start_from: 2, extra_per_student: 0 } };
+
+function load(options = {}) {
+  const html = readFileSync(gallery, 'utf8');
+  const begin = html.indexOf('/* LESSON-RULE-BEGIN */');
+  const end = html.indexOf('/* LESSON-RULE-END */');
+  if (begin < 0 || end < 0) throw new Error('总览页里找不到 LESSON-RULE 标记');
+  const block = html.slice(begin, end);
+  const calls = { fetches: [], toasts: [], renders: 0 };
+  const elements = { 'day-rule-select': { value: options.dayRuleValue || '' } };
+  const sandbox = {
+    document: { getElementById: (id) => elements[id] || null },
+    PRICING: { tiers: [TIER], rules: options.rules || RULES },
+    DATA: { records: options.records || [], token: '' },
+    currentDate: options.currentDate || '2026-11-13',
+    money(v) { return v === null || v === undefined ? '待定价' : '¥' + Number(v).toFixed(2).replace(/\.00$/, ''); },
+    esc(v) { return String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); },
+    duration(r) {
+      const p = (t) => { const s = String(t).split(':'); return Number(s[0]) * 60 + Number(s[1]); };
+      return p(r.end) - p(r.start);
+    },
+    tierForGrade(grade) {
+      return (TIER.grades || []).indexOf(grade) !== -1 ? TIER : null;
+    },
+    showToast(text) { calls.toasts.push(text); },
+    render() { calls.renders += 1; },
+    apiBase: () => '',
+    fetch(url, opts) {
+      calls.fetches.push({ url: String(url), body: opts && opts.body ? JSON.parse(opts.body) : null });
+      return Promise.resolve({ json: () => Promise.resolve({ ok: true, message: 'ok', prices: {} }) });
+    },
+    console,
+  };
+  createContext(sandbox);
+  runInContext(block, sandbox, { filename: 'lesson-rule.js' });
+  return { sandbox, calls, elements };
+}
+
+const record = (over = {}) => Object.assign(
+  { id: 'L20261113-01', date: '2026-11-13', start: '14:00', end: '16:00', subject: '数学', students: ['张三', '李四', '王五'], grade: '初二', note: '' },
+  over,
+);
+
+// 1. 不选规则 = 老算法（年级段的起始人数/加价，这里都是 0）
+{
+  const { sandbox } = load();
+  const r = sandbox.priceOf(record());
+  check('没选规则按年级段算', r.total === 200 && r.extra === 0, JSON.stringify(r));
+  check('没选规则不带规则信息', r.rule === null && r.ruleMissing === false, JSON.stringify(r));
+}
+
+// 2. 小班规则：第 2 人起每人 +50，3 人 → 加 2 份
+{
+  const { sandbox } = load();
+  const r = sandbox.priceOf(record({ rule: 'rsmall' }));
+  check('小班规则按人头加价', r.base === 200 && r.extra === 100 && r.total === 300, JSON.stringify(r));
+  check('小班规则人数照实算', r.headcount === 3, String(r.headcount));
+}
+
+// 3. 固定规则：不加人头；仍按 单价×时长
+{
+  const { sandbox } = load();
+  const r = sandbox.priceOf(record({ rule: 'rbig' }));
+  check('固定规则不加人头费', r.total === 200 && r.extra === 0, JSON.stringify(r));
+  check('固定规则带规则信息', r.rule && r.rule.name === '大班笔试' && r.rule.fixed === true, JSON.stringify(r.rule));
+}
+
+// 4. 大班课：整班算 1 组（即使规则不固定也不按人头）
+{
+  const { sandbox } = load();
+  const r = sandbox.priceOf(record({ rule: 'rbigopen' }));
+  check('大班课按 1 组算', r.headcount === 1 && r.extra === 0 && r.total === 200, JSON.stringify(r));
+  const one = sandbox.priceOf(record({ rule: 'rbigopen', students: ['笔试'] }));
+  check('大班课填内容也是 1 组', one.headcount === 1 && one.total === 200, JSON.stringify(one));
+}
+
+// 5. 规则被删除：回退年级段，并标记 ruleMissing
+{
+  const { sandbox } = load();
+  const r = sandbox.priceOf(record({ rule: 'deleted-rule' }));
+  check('规则删了回退年级段', r.total === 200 && r.rule === null && r.ruleMissing === true, JSON.stringify(r));
+}
+
+// 6. 缺年级/未归类/未设单价 仍然「待定价」
+{
+  const { sandbox } = load();
+  check('缺年级待定价', sandbox.priceOf(record({ grade: '' })).total === null);
+  check('未归类待定价', sandbox.priceOf(record({ grade: '高三' })).total === null);
+}
+
+// 7. 规则下拉：选中态、规则已删除提示、改选触发 set_rule
+{
+  const { sandbox, calls } = load({ records: [record({ rule: 'rsmall' })] });
+  const html = sandbox.ruleSelectHtml({ id: 'L1', rule: 'rsmall' });
+  check('规则下拉带 data-id', html.indexOf('data-id="L1"') >= 0, html);
+  check('规则下拉选中当前规则', html.indexOf('value="rsmall" selected') >= 0, html);
+  const missing = sandbox.ruleSelectHtml({ id: 'L2', rule: 'gone' });
+  check('删除的规则有提示', missing.indexOf('规则已删除') >= 0 && missing.indexOf('missing') >= 0, missing);
+  sandbox.setLessonRule('L20261113-01', 'rbig');
+  await tick();
+  const post = calls.fetches.find((f) => f.body && f.body.action === 'set_rule');
+  check('单节改规则 POST set_rule', Boolean(post) && post.body.id === 'L20261113-01' && post.body.rule === 'rbig', JSON.stringify(post && post.body));
+}
+
+// 8. 当天规则条：全同 / 各自不同 / 应用
+{
+  const allSame = [record({ id: 'A', rule: 'rsmall' }), record({ id: 'B', rule: 'rsmall' })];
+  check('当天规则全同取该值', load({ records: allSame }).sandbox.dayRuleValue(allSame) === 'rsmall');
+  const mixed = [record({ id: 'A', rule: 'rsmall' }), record({ id: 'B', rule: '' })];
+  check('当天规则不同标记 mixed', load({ records: mixed }).sandbox.dayRuleValue(mixed) === '__mixed__');
+  check('没有记录时返回空', load({ records: [] }).sandbox.dayRuleValue([]) === '');
+
+  const bar = load({ records: mixed }).sandbox.dayRuleBarHtml(mixed);
+  check('当天规则条有下拉和按钮', bar.indexOf('id="day-rule-select"') >= 0 && bar.indexOf('应用到当天') >= 0, bar);
+  check('mixed 时显示各自不同', bar.indexOf('各自不同') >= 0, bar);
+
+  const { sandbox, calls } = load({ records: allSame, dayRuleValue: 'rbig' });
+  sandbox.applyDayRule();
+  await tick();
+  const post = calls.fetches.find((f) => f.body && f.body.action === 'set_day_rule');
+  check('应用到当天 POST set_day_rule', Boolean(post) && post.body.date === '2026-11-13' && post.body.rule === 'rbig', JSON.stringify(post && post.body));
+  check('应用后内存里的课都换成新规则', allSame.every((r) => r.rule === 'rbig'), JSON.stringify(allSame));
+}
+
+// 9. 大班课列名：全部大班才显示「授课内容」
+{
+  const { sandbox } = load();
+  check('全大班返回 true', sandbox.recordsAllBigClass([record({ rule: 'rbig' }), record({ rule: 'rbigopen' })]) === true);
+  check('混着小班返回 false', sandbox.recordsAllBigClass([record({ rule: 'rbig' }), record({ rule: 'rsmall' })]) === false);
+  check('没规则返回 false', sandbox.recordsAllBigClass([record()]) === false);
+  check('空列表返回 false', sandbox.recordsAllBigClass([]) === false);
+}
+
+console.log('');
+console.log(passed + ' passed, ' + failures.length + ' failed');
+if (failures.length) {
+  for (const f of failures) console.log('  - ' + f);
+  process.exit(1);
+}

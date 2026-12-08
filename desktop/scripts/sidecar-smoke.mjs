@@ -78,11 +78,61 @@ try {
     JSON.stringify(parenBody).slice(0, 200),
   );
 
+  // 课时费规则：配好年级单价 → 建规则 → 应用到当天 → 价格按规则算
+  const headers = { "Content-Type": "application/json", "X-ReLesson-Token": handle.token };
+  const pricingRes = await fetch(`${handle.baseUrl}/api/pricing`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      tiers: [{ id: "junior", grades: ["初二"], hourly: 100 }],
+    }),
+  });
+  check("设置年级单价", pricingRes.ok, String(pricingRes.status));
+
+  const ruleRes = await fetch(`${handle.baseUrl}/api/pricing-rules`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      action: "create",
+      rule: { name: "大班笔试", fixed: true, class_type: "big" },
+    }),
+  });
+  const ruleBody = await ruleRes.json();
+  check(
+    "新建课时费规则",
+    ruleRes.ok && ruleBody.ok && (ruleBody.rules || []).length === 1,
+    JSON.stringify(ruleBody).slice(0, 200),
+  );
+  const ruleId = (ruleBody.rules || [])[0]?.id;
+
+  const dayRes = await fetch(`${handle.baseUrl}/api/lessons`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ action: "set_day_rule", date: "2026-11-26", rule: ruleId }),
+  });
+  const dayBody = await dayRes.json();
+  check(
+    "当天所有课换规则",
+    dayRes.ok && dayBody.ok && dayBody.count === 1,
+    JSON.stringify(dayBody).slice(0, 200),
+  );
+  const dayPrice = (dayBody.prices || {})[Object.keys(dayBody.prices || {})[0]] || {};
+  check(
+    "价格按规则算",
+    dayPrice.total === 100 && dayPrice.rule && dayPrice.rule.name === "大班笔试",
+    JSON.stringify(dayPrice).slice(0, 200),
+  );
+
   const lessonsFile = path.join(tmp, "data", "lessons.json");
   check("数据已落盘", existsSync(lessonsFile));
   if (existsSync(lessonsFile)) {
     const payload = JSON.parse(readFileSync(lessonsFile, "utf8"));
     check("记录条数", (payload.records || []).length === 2, String((payload.records || []).length));
+    check(
+      "规则写在记录里",
+      (payload.records || []).some((rec) => rec.rule === ruleId),
+      JSON.stringify((payload.records || []).map((rec) => rec.rule)),
+    );
   }
 } finally {
   await handle.close();

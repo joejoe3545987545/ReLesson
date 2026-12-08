@@ -31,24 +31,42 @@ const EXPENSES = [
   { id: 'E20261120-01', kind: 'travel', from: '2026-11-20', to: '2026-11-20', amount: 50 }
 ];
 
+const RULES = [
+  { id: 'rbig', name: '大班笔试', fixed: true, class_type: 'big', start_from: 2, extra_per_student: 0 },
+  { id: 'rsmall', name: '小班加价', fixed: false, class_type: 'small', start_from: 2, extra_per_student: 50 }
+];
+const PRICING = {
+  tiers: [{ id: 'junior', name: '初中', grades: ['初二', '初三'], hourly: 100, group: { start_from: 2, extra_per_student: 0 } }],
+  rules: RULES
+};
+
 function loadBlock(options = {}) {
   const html = readFileSync(gallery, 'utf8');
   const begin = html.indexOf('/* ALL-RECORDS-BEGIN */');
   const end = html.indexOf('/* ALL-RECORDS-END */');
+  const ruleBegin = html.indexOf('/* LESSON-RULE-BEGIN */');
+  const ruleEnd = html.indexOf('/* LESSON-RULE-END */');
   if (begin < 0 || end < 0) throw new Error('总览页里找不到 ALL-RECORDS 标记');
-  const block = html.slice(begin, end);
-  const calls = { fetches: [], renders: 0, storage: {} };
+  if (ruleBegin < 0 || ruleEnd < 0) throw new Error('总览页里找不到 LESSON-RULE 标记');
+  const block = html.slice(ruleBegin, ruleEnd) + '\n' + html.slice(begin, end);
+  const calls = { fetches: [], renders: 0, storage: {}, toasts: [] };
   const panel = { innerHTML: '' };
+  const dataRecords = options.records || RECORDS;
   const sandbox = {
     document: { getElementById: (id) => (id === 'panel' ? panel : null) },
-    DATA: { records: options.records || RECORDS, expenses: options.expenses || EXPENSES, columns: options.columns || {} },
+    DATA: { records: dataRecords, expenses: options.expenses || EXPENSES, columns: options.columns || {} },
+    PRICING,
     allFrom: '', allTo: '',
     money(v) { return v === null || v === undefined ? '待定价' : '¥' + Number(v).toFixed(2).replace(/\.00$/, ''); },
     esc(v) { return String(v ?? ''); },
     hours(m) { return String(Math.round(m / 60 * 100) / 100); },
     weekLabel(d) { return '周' + String(d || '').slice(8); },
     duration(r) { return 120; },
-    priceOf() { return { total: 200 }; },
+    tierForGrade(grade) {
+      return PRICING.tiers.find((t) => (t.grades || []).indexOf(grade) !== -1) || null;
+    },
+    showToast(text) { calls.toasts.push(text); },
+    render() { calls.renders += 1; },
     dayTotals(recs) {
       const people = recs.reduce((s, r) => s + (r.students || []).length, 0);
       return { people, mins: recs.length * 120, amount: recs.length * 200, priced: recs.length, unpriced: 0 };
@@ -72,6 +90,7 @@ function loadBlock(options = {}) {
 }
 
 const count = (text, needle) => (text.match(new RegExp(needle, 'g')) || []).length;
+const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 // 1. 基本渲染：路费/住宿列都在，跨天路费合并
 {
@@ -129,7 +148,7 @@ const count = (text, needle) => (text.match(new RegExp(needle, 'g')) || []).leng
   check('关掉编号后仍重渲染', calls.renders === 1);
   check('关掉编号会存本地', JSON.parse(calls.storage.lessonColumns || '{}').id === false, calls.storage.lessonColumns);
   check('关掉编号会通知服务端', calls.fetches.some((f) => f.url.indexOf('/api/ui-state') >= 0), JSON.stringify(calls.fetches.map((f) => f.url)));
-  check('关掉编号后表头少一列', (html.match(/<th>/g) || []).length === 11, String((html.match(/<th>/g) || []).length));
+  check('关掉编号后表头少一列', (html.match(/<th>/g) || []).length === 12, String((html.match(/<th>/g) || []).length));
 }
 
 // 3. 关掉路费列：不再合并、不再占格
@@ -150,14 +169,32 @@ const count = (text, needle) => (text.match(new RegExp(needle, 'g')) || []).leng
   check('关掉住宿后不显示住宿金额', html.indexOf('¥200') < 0);
 }
 
-// 5. 列开关条：11 个可选项 + 日期固定
+// 5. 列开关条：12 个可选项 + 日期固定
 {
   const { sandbox, panel } = loadBlock();
   const html = sandbox.renderAll();
   check('列开关条存在', html.indexOf('显示列：') >= 0);
-  check('11 个复选框', count(html, 'type="checkbox"') === 11, String(count(html, 'type="checkbox"')));
-  check('复选框默认勾选', count(html, 'type="checkbox" checked') === 11, String(count(html, 'type="checkbox" checked')));
+  check('12 个复选框', count(html, 'type="checkbox"') === 12, String(count(html, 'type="checkbox"')));
+  check('复选框默认勾选', count(html, 'type="checkbox" checked') === 12, String(count(html, 'type="checkbox" checked')));
   check('提示日期固定', html.indexOf('日期列固定显示') >= 0);
+}
+
+// 5.1 规则列：下拉显示当前规则，改成别的会 POST set_rule
+{
+  const records = [
+    { id: 'L-A', date: '2026-11-13', start: '10:00', end: '12:00', subject: '数学', students: ['张三'], grade: '初二', note: '', rule: 'rsmall' },
+    { id: 'L-B', date: '2026-11-13', start: '14:00', end: '16:00', subject: '英语', students: ['李四'], grade: '初三', note: '' }
+  ];
+  const { sandbox, calls } = loadBlock({ records, expenses: [] });
+  const html = sandbox.renderAll();
+  check('总表有规则列', html.indexOf('<th>规则</th>') >= 0);
+  check('规则列在课时费之前', html.indexOf('<th>规则</th>') < html.indexOf('<th>课时费</th>'));
+  check('规则下拉带当前选择', html.indexOf('<option value="rsmall" selected>小班加价 · 大班</option>') < 0 && html.indexOf('value="rsmall" selected') >= 0, html.slice(0, 500));
+  check('没选规则时默认按年级段', html.indexOf('<option value="" selected>按年级段</option>') >= 0);
+  sandbox.setLessonRule('L-B', 'rbig');
+  await tick();
+  const post = calls.fetches.find((f) => f.body && f.body.action === 'set_rule');
+  check('改规则走 set_rule', Boolean(post) && post.body.id === 'L-B' && post.body.rule === 'rbig', JSON.stringify(post && post.body));
 }
 
 // 6. 没有报销时不显示多余列内容

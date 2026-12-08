@@ -264,6 +264,85 @@ def run() -> bool:
         check("规则摘要", "初中" in lesson.pricing_summary(pricing))
         check("体检提示未设单价", any("未设置" in i for i in lesson.check_pricing(db, zero_pricing)))
 
+        print("[8.1] 命名课时费规则（大班/小班、固定、人头加价）")
+        rule_data = lesson.normalize_pricing_rules({"rules": [
+            {"name": "大班笔试", "fixed": True, "class_type": "big"},
+            {"name": "小班加价", "class_type": "small", "start_from": 2, "extra_per_student": 50},
+        ]})
+        check("规则库归一化", [r["name"] for r in rule_data["rules"]] == ["大班笔试", "小班加价"], str(rule_data))
+        check("规则自动分配 id", all(r["id"].startswith("r") for r in rule_data["rules"]))
+        check("拒绝重名规则", raises(lambda: lesson.normalize_pricing_rules({"rules": [
+            {"name": "同名"}, {"name": "同名"}
+        ]}), lesson.ValidationError))
+        check("拒绝空规则名", raises(lambda: lesson.normalize_pricing_rules({"rules": [{"name": "  "}]}),
+                                lesson.ValidationError))
+        check("拒绝未知班型", raises(lambda: lesson.normalize_pricing_rules({"rules": [
+            {"name": "x", "class_type": "中班"}
+        ]}), lesson.ValidationError))
+        check("拒绝负的每人加价", raises(lambda: lesson.normalize_pricing_rules({"rules": [
+            {"name": "x", "extra_per_student": -1}
+        ]}), lesson.ValidationError))
+        check("拒绝起始人数 < 1", raises(lambda: lesson.normalize_pricing_rules({"rules": [
+            {"name": "x", "start_from": 0}
+        ]}), lesson.ValidationError))
+
+        rules_root = tmp / "rules-root"
+        rules_root.mkdir(parents=True, exist_ok=True)
+        (rules_root / "teachers.json").write_text('{"teachers": []}', encoding="utf-8")
+        lesson.save_pricing_rules(rule_data, rules_root)
+        lesson.save_pricing_rules(rule_data, rules_root)
+        check("规则库落盘", (rules_root / "pricing_rules.json").is_file())
+        loaded_rules = lesson.load_pricing_rules(rules_root)
+        check("规则库读回来", len(loaded_rules["rules"]) == 2 and not loaded_rules.get("error"), str(loaded_rules))
+        check("规则库备份", (rules_root / "pricing_rules.json.bak").exists())
+
+        rules_data_dir = rules_root / "data"
+        rules_data_dir.mkdir(parents=True, exist_ok=True)
+        lesson.save_pricing(pricing, rules_data_dir)
+        with_rules = lesson.load_pricing(rules_data_dir)
+        check("load_pricing 带上规则", len(with_rules.get("rules") or []) == 2, str(with_rules.get("rules")))
+        with_rules_saved = dict(with_rules)
+        lesson.save_pricing(with_rules_saved, rules_data_dir)
+        raw_pricing = json.loads((rules_data_dir / "pricing.json").read_text(encoding="utf-8"))
+        check("pricing.json 不混进规则", "rules" not in raw_pricing, str(list(raw_pricing)))
+
+        big_rule = rule_data["rules"][0]
+        small_rule = rule_data["rules"][1]
+        rule_pricing = lesson.normalize_pricing({"tiers": [
+            {"id": "junior", "grades": ["初二"], "hourly": 100, "group": {"start_from": 2, "extra_per_student": 0}}
+        ]})
+        rule_pricing["rules"] = rule_data["rules"]
+        three = {"id": "L1", "date": "2026-11-26", "start": "14:00", "end": "16:00",
+                 "subject": "数学", "students": ["甲", "乙", "丙"], "grade": "初二", "note": ""}
+        check("无规则沿用年级段", lesson.compute_price(three, rule_pricing)["total"] == 200.0)
+        small_price = lesson.compute_price({**three, "rule": small_rule["id"]}, rule_pricing)
+        check("小班规则按人头加价", small_price["total"] == 300.0 and small_price["extra_count"] == 2, str(small_price))
+        fixed_price = lesson.compute_price({**three, "rule": big_rule["id"]}, rule_pricing)
+        check("固定规则不加人头费", fixed_price["total"] == 200.0 and fixed_price["extra"] == 0.0, str(fixed_price))
+        check("大班课整班算 1 组", fixed_price["headcount"] == 1, str(fixed_price["headcount"]))
+        check("规则信息带在结果里", fixed_price["rule"]["name"] == "大班笔试", str(fixed_price.get("rule")))
+        missing_price = lesson.compute_price({**three, "rule": "r-gone"}, rule_pricing)
+        check("规则删了回退年级段", missing_price["total"] == 200.0 and missing_price["rule_missing"] is True,
+              str(missing_price))
+        check("体检提示悬空规则", any("规则不存在" in i for i in lesson.check_pricing(
+            {"records": [{**three, "rule": "r-gone"}]}, rule_pricing)))
+
+        usage_root = tmp / "usage-root"
+        usage_data = usage_root / "data"
+        usage_data.mkdir(parents=True, exist_ok=True)
+        usage_db = lesson.empty_db()
+        lesson.add_record(usage_db, "2026-11-26", start="14:00", end="15:00",
+                          subject="数学", students="甲", grade="初二", force=True)
+        usage_db["records"][0]["rule"] = small_rule["id"]
+        lesson.save_db(usage_db, usage_data)
+        lesson.save_roster(usage_root, {
+            "schema": 1, "current": "t0",
+            "teachers": [{"id": "t0", "name": "默认", "base": None}],
+        })
+        usage = lesson.rule_usage(usage_root, lesson.load_roster(usage_root),
+                                  (usage_data, usage_root / "exports", usage_root / "page.html"))
+        check("统计规则被引用次数", usage.get(small_rule["id"]) == 1, str(usage))
+
         print("[9] Markdown")
         day_md = lesson.render_day_md(
             sorted(reloaded["records"], key=lesson.record_key), date(2026, 11, 26), pricing
@@ -307,11 +386,11 @@ def run() -> bool:
         lesson.export_master_xlsx(reloaded, master_path, pricing)
         mwb = load_workbook(master_path)
         mws = mwb.active
-        check("总表表头", mws["A1"].value == "日期" and mws["J1"].value == "编号",
+        check("总表表头", mws["A1"].value == "日期" and mws["K1"].value == "编号",
               f"{mws['A1'].value}/{mws['L1'].value}")
-        check("总表课时费列", mws["H1"].value == "课时费")
-        check("总表有路费列", mws["L1"].value == "路费")
-        check("总表有住宿费列", mws["K1"].value == "住宿费")
+        check("总表课时费列", mws["I1"].value == "课时费")
+        check("总表有路费列", mws["M1"].value == "路费")
+        check("总表有住宿费列", mws["L1"].value == "住宿费")
         check("总表行数（含合计行）", mws.max_row == 1 + len(reloaded["records"]) + 1, str(mws.max_row))
         check("总表排序", mws["A2"].value == "2026-11-26")
 
@@ -720,13 +799,13 @@ def run() -> bool:
         check("总表科目居中", merge_ws["D2"].alignment.horizontal == "center", str(merge_ws["D2"].alignment.horizontal))
         check("总表：同一天日期合并", "A2:A3" in merged, str(sorted(merged)))
         check("总表：同一天星期合并", "B2:B3" in merged)
-        check("总表：同一天编号合并", "J2:J3" in merged)
-        check("总表：路费跨天合并", "L2:L5" in merged, str(sorted(merged)))
+        check("总表：同一天编号合并", "K2:K3" in merged)
+        check("总表：路费跨天合并", "M2:M5" in merged, str(sorted(merged)))
         check("总表：住宿同天合并", "K2:K3" in merged)
-        check("总表：路费金额只在首行", merge_ws["L2"].value == 300 and merge_ws["L3"].value is None)
-        check("总表：住宿金额", merge_ws["K2"].value == 50 and merge_ws["K4"].value == 70)
+        check("总表：路费金额只在首行", merge_ws["M2"].value == 300 and merge_ws["M3"].value is None)
+        check("总表：住宿金额", merge_ws["L2"].value == 50 and merge_ws["L4"].value == 70)
         check("总表：只有住宿的天也占一行", merge_ws["A4"].value == "2026-11-27" and not merge_ws["D4"].value)
-        check("总表：编号按天", merge_ws["J2"].value == "L20261126" and merge_ws["J5"].value == "L20261128")
+        check("总表：编号按天", merge_ws["K2"].value == "L20261126" and merge_ws["K5"].value == "L20261128")
         footer_text = str(merge_ws.cell(row=merge_ws.max_row, column=1).value)
         check("总表合计行：节数时长", "共 3 节" in footer_text and "合计 3 小时" in footer_text, footer_text)
         check("总表合计行：课时费", "课时费 ¥450" in footer_text, footer_text)
@@ -818,6 +897,45 @@ def run() -> bool:
             check("工具：确认删除", status == 200 and json.loads(body)["count"] == 1)
             status, body = http_post("/api/tool", {"name": "nope", "arguments": {}}, {"X-ReLesson-Token": "t0k"})
             check("工具：未知工具报错", status == 400)
+
+            # 规则按「每小时单价 × 时长」算，先把初中的单价配上
+            lesson.save_pricing(
+                lesson.normalize_pricing({"tiers": [
+                    {"id": "junior", "grades": ["初二"], "hourly": 100}
+                ]}),
+                tool_dir / "data",
+            )
+            status, body = http_post("/api/pricing-rules", {"action": "create", "rule": {
+                "name": "大班笔试", "fixed": True, "class_type": "big"}}, {"X-ReLesson-Token": "t0k"})
+            created_rule = json.loads(body)
+            check("规则接口：新建", status == 200 and created_rule["ok"] and len(created_rule["rules"]) == 1, body[:160])
+            rule_id = created_rule["rules"][0]["id"]
+            status, body = http_post("/api/pricing-rules", {"action": "create", "rule": {
+                "name": "大班笔试"}}, {"X-ReLesson-Token": "t0k"})
+            check("规则接口：重名报错", status == 400 and not json.loads(body)["ok"], body[:120])
+            status, body = http_get("/api/pricing-rules", {"X-ReLesson-Token": "t0k"})
+            check("规则接口：列表", status == 200 and len(json.loads(body)["rules"]) == 1, body[:120])
+
+            status, body = http_post("/api/tool", {"name": "add_lesson_text", "arguments": {
+                "text": "11月26号下午2点到4点 数学 张三 初二"}}, {"X-ReLesson-Token": "t0k"})
+            record_id = json.loads(body)["records"][0]["id"]
+            status, body = http_post("/api/lessons", {"action": "set_rule", "id": record_id,
+                                                      "rule": rule_id}, {"X-ReLesson-Token": "t0k"})
+            set_rule_body = json.loads(body)
+            check("课时接口：单节指定规则",
+                  status == 200 and set_rule_body["ok"] and set_rule_body["records"][0]["rule"] == rule_id,
+                  body[:160])
+            check("课时接口：价格按规则算",
+                  set_rule_body["prices"][record_id]["rule"]["name"] == "大班笔试", body[:160])
+            status, body = http_post("/api/lessons", {"action": "set_day_rule", "date": "2026-11-26",
+                                                      "rule": rule_id}, {"X-ReLesson-Token": "t0k"})
+            check("课时接口：整天换规则", status == 200 and json.loads(body)["count"] >= 1, body[:160])
+            status, body = http_post("/api/lessons", {"action": "set_rule", "id": record_id,
+                                                      "rule": "nope"}, {"X-ReLesson-Token": "t0k"})
+            check("课时接口：未知规则报错", status == 400, body[:120])
+            status, body = http_post("/api/pricing-rules", {"action": "delete", "id": rule_id},
+                                     {"X-ReLesson-Token": "t0k"})
+            check("规则接口：删除", status == 200 and json.loads(body)["rules"] == [], body[:120])
         finally:
             server.shutdown()
             server.server_close()
