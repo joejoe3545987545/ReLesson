@@ -18,9 +18,10 @@ function check(name, ok, detail) {
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 const RULES = [
-  { id: 'rbig', name: '大班笔试', fixed: true, class_type: 'big', start_from: 2, extra_per_student: 0 },
-  { id: 'rsmall', name: '小班加价', fixed: false, class_type: 'small', start_from: 2, extra_per_student: 50 },
-  { id: 'rbigopen', name: '大班不固定', fixed: false, class_type: 'big', start_from: 2, extra_per_student: 30 }
+  { id: 'rbig', name: '大班笔试', fixed: true, class_type: 'big', amount: 0, start_from: 2, extra_per_student: 0 },
+  { id: 'rsmall', name: '小班加价', fixed: false, class_type: 'small', amount: 0, start_from: 2, extra_per_student: 50 },
+  { id: 'rbigopen', name: '大班不固定', fixed: false, class_type: 'big', amount: 0, start_from: 1, extra_per_student: 30 },
+  { id: 'ramount', name: '大班按节', fixed: false, class_type: 'big', amount: 300, start_from: 2, extra_per_student: 0 }
 ];
 const TIER = { id: 'junior', name: '初中', grades: ['初二'], hourly: 100, group: { start_from: 2, extra_per_student: 0 } };
 
@@ -89,13 +90,28 @@ const record = (over = {}) => Object.assign(
   check('固定规则带规则信息', r.rule && r.rule.name === '大班笔试' && r.rule.fixed === true, JSON.stringify(r.rule));
 }
 
-// 4. 大班课：整班算 1 组（即使规则不固定也不按人头）
+// 4. 大班课：整班算 1 组，就算规则不固定、起始人数是 1 也不加人头
 {
   const { sandbox } = load();
   const r = sandbox.priceOf(record({ rule: 'rbigopen' }));
   check('大班课按 1 组算', r.headcount === 1 && r.extra === 0 && r.total === 200, JSON.stringify(r));
   const one = sandbox.priceOf(record({ rule: 'rbigopen', students: ['笔试'] }));
   check('大班课填内容也是 1 组', one.headcount === 1 && one.total === 200, JSON.stringify(one));
+  const many = sandbox.priceOf(record({ rule: 'rbigopen', students: ['张三', '李四', '王五'] }));
+  check('大班课多人也不加钱', many.extra === 0 && many.total === 200, JSON.stringify(many));
+}
+
+// 4.1 规则写了「每节课金额」：不看时长、不看人数，也不要求填年级
+{
+  const { sandbox } = load();
+  const fixedByAmount = sandbox.priceOf(record({ rule: 'ramount' }));
+  check('规则金额直接生效', fixedByAmount.total === 300 && fixedByAmount.extra === 0, JSON.stringify(fixedByAmount));
+  const short = sandbox.priceOf(record({ rule: 'ramount', start: '14:00', end: '15:00' }));
+  check('规则金额不看时长', short.total === 300, JSON.stringify(short));
+  const noGrade = sandbox.priceOf(record({ rule: 'ramount', grade: '' }));
+  check('填了金额没年级也能算', noGrade.total === 300 && !noGrade.reason, JSON.stringify(noGrade));
+  const manyPeople = sandbox.priceOf(record({ rule: 'ramount', students: ['甲', '乙', '丙'] }));
+  check('规则金额不按人头', manyPeople.total === 300 && manyPeople.extra === 0, JSON.stringify(manyPeople));
 }
 
 // 5. 规则被删除：回退年级段，并标记 ruleMissing

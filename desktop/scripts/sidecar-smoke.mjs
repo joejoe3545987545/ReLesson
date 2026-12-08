@@ -123,6 +123,30 @@ try {
     JSON.stringify(dayPrice).slice(0, 200),
   );
 
+  // 规则里填「每节课金额」：不看时长/人数，直接按金额算
+  const amountRuleRes = await fetch(`${handle.baseUrl}/api/pricing-rules`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      action: "create",
+      rule: { name: "面试按节", class_type: "big", amount: 260 },
+    }),
+  });
+  const amountRuleBody = await amountRuleRes.json();
+  const amountRule = (amountRuleBody.rules || []).find((r) => r.name === "面试按节") || {};
+  check("新建带金额的规则", amountRuleRes.ok && amountRule.amount === 260, JSON.stringify(amountRuleBody).slice(0, 200));
+  const amountDayRes = await fetch(`${handle.baseUrl}/api/lessons`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ action: "set_day_rule", date: "2026-11-26", rule: amountRule.id }),
+  });
+  const amountDayBody = await amountDayRes.json();
+  const amountPrice = (amountDayBody.prices || {})[Object.keys(amountDayBody.prices || {})[0]] || {};
+  check(
+    "规则金额直接当课时费",
+    amountDayBody.ok && amountPrice.total === 260,
+    JSON.stringify(amountPrice).slice(0, 200),
+  );
   const lessonsFile = path.join(tmp, "data", "lessons.json");
   check("数据已落盘", existsSync(lessonsFile));
   if (existsSync(lessonsFile)) {
@@ -130,7 +154,7 @@ try {
     check("记录条数", (payload.records || []).length === 2, String((payload.records || []).length));
     check(
       "规则写在记录里",
-      (payload.records || []).some((rec) => rec.rule === ruleId),
+      (payload.records || []).some((rec) => rec.rule === amountRule.id),
       JSON.stringify((payload.records || []).map((rec) => rec.rule)),
     );
   }

@@ -913,6 +913,7 @@ def normalize_rule(item, rule_id: str | None = None, taken: set[str] | None = No
         "name": name,
         "fixed": _to_bool(item.get("fixed")),
         "class_type": class_type,
+        "amount": _to_number(item.get("amount", 0), f"「{name}」的每节课金额", 0),
         "start_from": _to_int(item.get("start_from", 2), f"「{name}」的起始人数", 1),
         "extra_per_student": _to_number(
             item.get("extra_per_student", 0), f"「{name}」的每人加价", 0
@@ -1027,21 +1028,6 @@ def compute_price(record: dict, pricing: dict | None = None) -> dict:
         "headcount": 0,
         "rule_missing": False,
     }
-    if not grade:
-        result["reason"] = "缺少年级"
-        return result
-    tier = find_tier(pricing, grade)
-    if tier is None:
-        result["reason"] = "年级未归类"
-        return result
-    result["tier"] = tier["name"]
-    result["hourly"] = tier["hourly"]
-    if tier["hourly"] <= 0:
-        result["reason"] = "未设置单价"
-        return result
-
-    # 选了命名规则就按规则算：固定 = 不加人头费；大班课 = 整班算 1 组。
-    # 没选规则（或规则已被删除）仍然走年级段自己的「第几人起加价」。
     rule = find_rule(pricing, record.get("rule"))
     if rule is None and str(record.get("rule") or "").strip():
         result["rule_missing"] = True
@@ -1056,17 +1042,49 @@ def compute_price(record: dict, pricing: dict | None = None) -> dict:
             "name": rule["name"],
             "fixed": bool(rule["fixed"]),
             "class_type": rule["class_type"],
+            "amount": float(rule.get("amount") or 0),
         }
-        if rule["fixed"]:
-            start_from = 1
-            per_extra = 0.0
-        else:
-            start_from = int(rule["start_from"])
-            per_extra = float(rule["extra_per_student"])
-    else:
+        # 规则直接写了「每节课多少钱」：不看时长、不看人数，也不要求填年级。
+        amount = float(rule.get("amount") or 0)
+        if amount > 0:
+            tier = find_tier(pricing, grade) if grade else None
+            result.update(
+                {
+                    "tier": tier["name"] if tier else "按规则金额",
+                    "hourly": tier["hourly"] if tier else 0.0,
+                    "base": round(amount, 2),
+                    "extra": 0.0,
+                    "extra_count": 0,
+                    "headcount": count,
+                    "total": round(amount, 2),
+                }
+            )
+            return result
+
+    if not grade:
+        result["reason"] = "缺少年级"
+        return result
+    tier = find_tier(pricing, grade)
+    if tier is None:
+        result["reason"] = "年级未归类"
+        return result
+    result["tier"] = tier["name"]
+    result["hourly"] = tier["hourly"]
+    if tier["hourly"] <= 0:
+        result["reason"] = "未设置单价"
+        return result
+
+    # 大班课整班算 1 组，本来就不会「多一个人多钱」；固定规则同理。
+    no_head_charge = rule is not None and (rule["fixed"] or rule["class_type"] == "big")
+    if rule is not None and not no_head_charge:
+        start_from = int(rule["start_from"])
+        per_extra = float(rule["extra_per_student"])
+    elif rule is None:
         start_from = int(tier["group"]["start_from"])
         per_extra = float(tier["group"]["extra_per_student"])
-    extra_count = max(0, count - start_from + 1)
+    else:
+        start_from, per_extra = 1, 0.0
+    extra_count = 0 if no_head_charge else max(0, count - start_from + 1)
     base = (Decimal(str(tier["hourly"])) * Decimal(minutes) / Decimal(60)).quantize(
         Decimal("0.01"), rounding=ROUND_HALF_UP
     )
@@ -3193,9 +3211,18 @@ function ruleById(id) {
 function ruleShortText(rule) {
   if (!rule) return '';
   const parts = [rule.name];
+  const amount = Number(rule.amount) || 0;
+  if (amount > 0) parts.push('¥' + amount.toLocaleString('zh-CN'));
   if (rule.class_type === 'big') parts.push('大班');
   if (rule.fixed) parts.push('固定');
   return parts.join(' · ');
+}
+function ruleHintText(rule) {
+  if (!rule) return '';
+  if (Number(rule.amount) > 0) return '按每节课 ¥' + Number(rule.amount).toLocaleString('zh-CN') + ' 算';
+  if (rule.fixed) return '固定课时费：单价 × 时长';
+  if (rule.class_type === 'big') return '大班课：整班按 1 组算';
+  return '第 ' + rule.start_from + ' 人起，每多 1 人加 ¥' + (Number(rule.extra_per_student) || 0);
 }
 function recordsAllBigClass(recs) {
   if (!recs || !recs.length) return false;
@@ -3204,7 +3231,8 @@ function recordsAllBigClass(recs) {
     return !!rule && rule.class_type === 'big';
   });
 }
-function ruleOptionsHtml(selectedId) {  const current = String(selectedId || '');
+function ruleOptionsHtml(selectedId) {
+  const current = String(selectedId || '');
   let html = '<option value=""' + (current ? '' : ' selected') + '>按年级段</option>';
   RULES.forEach(function (rule) {
     const id = String(rule.id);
@@ -3221,7 +3249,8 @@ function ruleSelectHtml(record) {
   if (missing) options += '<option value="" selected>规则已删除（按年级段）</option>';
   options += ruleOptionsHtml(missing ? '' : current);
   return '<select class="rule-select' + (missing ? ' missing' : '') + '" data-id="' + esc(id) +
-    '" onchange="setLessonRule(this.getAttribute(\'data-id\'), this.value)">' + options + '</select>';
+    '" title="' + esc(missing ? '规则已删除' : ruleHintText(ruleById(current))) + '"' +
+    ' onchange="setLessonRule(this.getAttribute(\'data-id\'), this.value)">' + options + '</select>';
 }
 // 纯函数：给定年级段和规则，算出一节课的钱（和 Python compute_price 同一套公式）
 function priceBreakdown(record, tier, rulesList) {
@@ -3236,18 +3265,35 @@ function priceBreakdown(record, tier, rulesList) {
   let count = ((record && record.students) || []).length;
   if (rule && rule.class_type === 'big') count = 1;
   if (!count) count = 1;
+  // 规则里直接写了「每节课多少钱」：不看时长、不看人数
+  const amount = rule ? (Number(rule.amount) || 0) : 0;
+  if (amount > 0) {
+    return {
+      tier: tier ? tier.name : '按规则金额',
+      base: Math.round(amount * 100) / 100,
+      extra: 0,
+      extraCount: 0,
+      headcount: count,
+      total: Math.round(amount * 100) / 100,
+      rule: rule,
+      ruleMissing: false
+    };
+  }
+  if (!tier) {
+    return { tier: '', base: 0, extra: 0, extraCount: 0, headcount: count, total: null, rule: rule, ruleMissing: false };
+  }
+  // 大班课整班算 1 组，本来就不会「多一个人多钱」；固定规则同理。
+  const noHeadCharge = !!rule && (rule.fixed || rule.class_type === 'big');
   let startFrom = Number(tier.group.start_from) || 1;
   let perExtra = Number(tier.group.extra_per_student) || 0;
-  if (rule) {
-    if (rule.fixed) {
-      startFrom = 1;
-      perExtra = 0;
-    } else {
-      startFrom = Number(rule.start_from) || 1;
-      perExtra = Number(rule.extra_per_student) || 0;
-    }
+  if (rule && !noHeadCharge) {
+    startFrom = Number(rule.start_from) || 1;
+    perExtra = Number(rule.extra_per_student) || 0;
+  } else if (rule) {
+    startFrom = 1;
+    perExtra = 0;
   }
-  const extraCount = Math.max(0, count - startFrom + 1);
+  const extraCount = noHeadCharge ? 0 : Math.max(0, count - startFrom + 1);
   const base = Math.round(Number(tier.hourly) * mins / 60 * 100) / 100;
   const extra = Math.round(extraCount * perExtra * 100) / 100;
   return {
@@ -3262,6 +3308,9 @@ function priceBreakdown(record, tier, rulesList) {
   };
 }
 function priceOf(r) {
+  const rule = ruleById(r.rule);
+  // 规则写了固定金额：不用年级也不用时长
+  if (rule && Number(rule.amount) > 0) return priceBreakdown(r, null, RULES);
   const grade = String(r.grade || '').trim();
   if (!grade) return { reason: '缺少年级', total: null };
   const tier = tierForGrade(grade);
@@ -4855,27 +4904,39 @@ HOME_TEMPLATE = r"""<!doctype html>
   .modal-box input { width:100%; padding:8px 10px; border:1px solid var(--line); border-radius:6px; font:inherit; margin-bottom:14px; }
   .modal-actions { display:flex; justify-content:flex-end; gap:8px; }
   /* ── 课时费规则库 ── */
-  .head-actions { display:flex; gap:8px; align-items:center; margin-top:12px; flex-wrap:wrap; }
+  .head-actions { display:flex; gap:10px; align-items:center; margin-top:14px; flex-wrap:wrap; }
+  .btn.ghost { background:transparent; border-color:transparent; color:var(--muted); padding:7px 10px; }
+  .btn.ghost:hover { background:#fff; border-color:var(--line); color:var(--accent); }
   .rules-view[hidden] { display:none; }
-  .rules-view h2 { margin:0 0 6px; font-size:17px; }
-  .rules-view .lead { color:var(--muted); font-size:12px; line-height:1.8; margin:0 0 14px; }
-  .rule-new { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px 16px; margin-bottom:18px; }
-  .rule-new h3 { margin:0 0 10px; font-size:14px; }
-  .rule-form { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
-  .rule-form input[type=text] { flex:1 1 240px; max-width:320px; padding:8px 12px; border:1px solid var(--line); border-radius:6px; font:inherit; }
-  .rule-form select { padding:8px 10px; border:1px solid var(--line); border-radius:6px; font:inherit; background:#fff; }
-  .rule-form .mini { width:64px; padding:6px 8px; border:1px solid var(--line); border-radius:6px; font:inherit; }
-  .rule-form input[disabled], .rule-card input[disabled] { background:#f1f3f7; color:#9aa3b2; cursor:not-allowed; }
-  .rule-list { display:flex; flex-direction:column; gap:12px; }
-  .rule-card { background:var(--card); border:1px solid var(--line); border-left:4px solid var(--accent); border-radius:12px; padding:14px 16px; display:flex; flex-direction:column; gap:10px; }
-  .rule-card .rule-top { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
-  .rule-card .rule-top input[type=text] { flex:1 1 220px; max-width:300px; padding:7px 10px; border:1px solid var(--line); border-radius:6px; font:inherit; font-weight:600; }
-  .rule-card .rule-top select { padding:7px 10px; border:1px solid var(--line); border-radius:6px; font:inherit; background:#fff; }
-  .rule-card .rule-bottom { display:flex; gap:12px; align-items:center; flex-wrap:wrap; color:var(--muted); font-size:13px; }
-  .rule-card .rule-bottom input { width:62px; padding:5px 8px; border:1px solid var(--line); border-radius:6px; font:inherit; }
-  .rule-card .rule-actions { margin-left:auto; display:flex; gap:8px; }
-  .rule-tag { display:inline-block; padding:1px 8px; border-radius:10px; font-size:12px; background:#eef2f9; color:var(--accent); }
-  .rule-empty { border:1px dashed var(--line); border-radius:12px; padding:40px 20px; text-align:center; color:var(--muted); background:#fbfcfe; line-height:1.9; }
+  .rules-head { display:flex; align-items:baseline; gap:10px; flex-wrap:wrap; margin-bottom:6px; }
+  .rules-head h2 { margin:0; font-size:18px; letter-spacing:.3px; }
+  .chip { display:inline-block; padding:2px 10px; border-radius:999px; background:#eef2f9; color:var(--accent); font-size:12px; font-weight:600; white-space:nowrap; }
+  .rules-lead { color:var(--muted); font-size:12.5px; line-height:1.9; margin:0 0 16px; max-width:920px; }
+  .rule-new { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:16px 18px; margin-bottom:18px; box-shadow:0 1px 2px rgba(15,23,42,.04); }
+  .rule-new h3 { margin:0 0 14px; font-size:14px; }
+  .rule-grid { display:grid; grid-template-columns:minmax(200px,1.6fr) minmax(150px,1fr) minmax(140px,.9fr) minmax(120px,.7fr); gap:12px 14px; align-items:end; }
+  .field { display:flex; flex-direction:column; gap:6px; min-width:0; }
+  .field > span { color:var(--muted); font-size:12px; }
+  .field input[type=text], .field input[type=number], .field select { width:100%; padding:8px 11px; border:1px solid var(--line); border-radius:8px; font:inherit; color:var(--ink); background:#fff; }
+  .field input:disabled { background:#f1f3f7; color:#9aa3b2; cursor:not-allowed; }
+  .field .nums { display:flex; align-items:center; gap:6px; color:var(--muted); font-size:12.5px; flex-wrap:wrap; }
+  .field .nums input { width:62px; padding:7px 8px; border:1px solid var(--line); border-radius:8px; font:inherit; color:var(--ink); text-align:center; }
+  .field .nums input:disabled { background:#f1f3f7; color:#9aa3b2; cursor:not-allowed; }
+  .check-field { display:flex; align-items:center; gap:8px; font-size:13px; padding:9px 0; cursor:pointer; }
+  .rule-form-actions { display:flex; justify-content:flex-end; margin-top:14px; }
+  .rule-form-actions .btn { min-width:110px; }
+  .rules-view input:focus, .rules-view select:focus { outline:none; border-color:var(--accent); box-shadow:0 0 0 3px rgba(47,85,151,.12); }
+  .rule-list { display:flex; flex-direction:column; gap:14px; }
+  .rule-card { position:relative; background:var(--card); border:1px solid var(--line); border-radius:14px; padding:16px 18px 14px; display:flex; flex-direction:column; gap:12px; transition:box-shadow .16s ease; }
+  .rule-card::before { content:''; position:absolute; left:0; top:16px; bottom:16px; width:3px; border-radius:3px; background:var(--accent); }
+  .rule-card:hover { box-shadow:0 10px 26px rgba(15,23,42,.08); }
+  .rule-card .field input[type=text] { font-weight:600; }
+  .rule-foot { display:flex; align-items:center; gap:12px; flex-wrap:wrap; border-top:1px dashed var(--line); padding-top:12px; }
+  .rule-foot .usage { font-size:12px; color:var(--muted); }
+  .rule-foot .usage b { color:var(--accent); }
+  .rule-actions { margin-left:auto; display:flex; gap:8px; }
+  .rule-empty { border:1px dashed var(--line); border-radius:14px; padding:46px 20px; text-align:center; color:var(--muted); background:#fbfcfe; line-height:1.9; }
+  .rule-empty .big { font-size:15px; color:var(--ink); margin-bottom:4px; }
   @media (max-width: 640px) { header { padding:16px; } main { padding:16px; } }
 </style>
 </head>
@@ -4898,24 +4959,34 @@ HOME_TEMPLATE = r"""<!doctype html>
     <div class="grid" id="teacher-list"></div>
   </section>
   <section class="rules-view" id="rules-view" hidden>
-    <h2>课时费规则</h2>
-    <p class="lead">
-      这里建的是「怎么算课时费」的规则，所有老师共用；每小时单价仍在每位老师的「年级单价」页里按年级段设置。<br>
-      勾「课时费固定」= 只按 每小时单价 × 时长，不按人头加价；大班课按整班 1 组算，「学生」栏写授课内容（如「笔试」「面试」）。
+    <div class="rules-head"><h2>课时费规则</h2><span class="chip" id="rules-count">0 条</span></div>
+    <p class="rules-lead">
+      规则决定「这节课按什么算钱」，所有老师共用；每小时单价仍在每位老师的「年级单价」页里按年级段设置。<br>
+      填了「每节课金额」就直接按它算（不管上多久、几个人）；没填就按 单价 × 时长，勾「固定」或选「大班课」都不按人头加价。
     </p>
     <div class="rule-new">
       <h3>新建规则</h3>
-      <div class="rule-form">
-        <input type="text" id="new-rule-name" placeholder="规则名，例如：大班笔试" maxlength="24" autocomplete="off">
-        <label><input type="checkbox" id="new-rule-fixed" onchange="syncFixedInputs('new')"> 课时费固定</label>
-        <select id="new-rule-type">
-          <option value="small">小班课（记学生名字）</option>
-          <option value="big">大班课（记授课内容）</option>
-        </select>
-        <label>从第 <input type="number" min="1" step="1" class="mini" id="new-rule-from" value="2"> 人起</label>
-        <label>每多 1 人加 <input type="number" min="0" step="1" class="mini" id="new-rule-extra" value="0"> 元</label>
-        <button class="btn primary" id="create-rule" onclick="createRule()">添加规则</button>
+      <div class="rule-grid">
+        <label class="field"><span>规则名</span>
+          <input type="text" id="new-rule-name" placeholder="例如：大班笔试" maxlength="24" autocomplete="off">
+        </label>
+        <label class="field"><span>每节课金额（元，可空）</span>
+          <input type="number" min="0" step="0.01" id="new-rule-amount" placeholder="留空 = 按单价×时长" oninput="syncRuleInputs('new')">
+        </label>
+        <label class="field"><span>班型</span>
+          <select id="new-rule-type" onchange="syncRuleInputs('new')">
+            <option value="small">小班课（记学生名字）</option>
+            <option value="big">大班课（记授课内容）</option>
+          </select>
+        </label>
+        <label class="check-field"><input type="checkbox" id="new-rule-fixed" onchange="syncRuleInputs('new')"> 课时费固定</label>
+        <div class="field" style="grid-column:span 2">
+          <span>人头加价（固定 / 大班课 / 填了金额时不用）</span>
+          <span class="nums">从第 <input type="number" min="1" step="1" id="new-rule-from" value="2"> 人起，每多 1 人加
+            <input type="number" min="0" step="1" id="new-rule-extra" value="0"> 元</span>
+        </div>
       </div>
+      <div class="rule-form-actions"><button class="btn primary" id="create-rule" onclick="createRule()">添加规则</button></div>
       <div class="hint" id="rules-error" style="display:none"></div>
     </div>
     <div class="rule-list" id="rule-list"></div>
@@ -5162,54 +5233,84 @@ function ruleUsage(id) {
 function ruleTypeText(rule) {
   return RULE_TYPE_TEXT[rule && rule.class_type] || '小班课';
 }
-function syncFixedInputs(scope) {
-  const isNew = scope === 'new';
-  const box = document.getElementById(isNew ? 'new-rule-fixed' : 'rule-fixed-' + scope);
-  const from = document.getElementById(isNew ? 'new-rule-from' : 'rule-from-' + scope);
-  const extra = document.getElementById(isNew ? 'new-rule-extra' : 'rule-extra-' + scope);
-  const disabled = !!(box && box.checked);
-  if (from) from.disabled = disabled;
-  if (extra) extra.disabled = disabled;
+function ruleSummary(rule) {
+  const parts = [String((rule && rule.name) || '')];
+  const amount = Number(rule && rule.amount) || 0;
+  if (amount > 0) parts.push('¥' + amount.toLocaleString('zh-CN'));
+  if (rule && rule.class_type === 'big') parts.push('大班');
+  if (rule && rule.fixed) parts.push('固定');
+  return parts.join(' · ');
+}
+function ruleFieldId(scope, name) {
+  return scope === 'new' ? 'new-rule-' + name : 'rule-' + name + '-' + scope;
+}
+// 固定 / 大班课 / 填了每节课金额 → 都不按人头加价，两个输入框灰掉
+function syncRuleInputs(scope) {
+  const fixedEl = document.getElementById(ruleFieldId(scope, 'fixed'));
+  const typeEl = document.getElementById(ruleFieldId(scope, 'type'));
+  const amountEl = document.getElementById(ruleFieldId(scope, 'amount'));
+  const fixed = !!(fixedEl && fixedEl.checked);
+  const big = !!(typeEl && typeEl.value === 'big');
+  const amount = Number((amountEl && amountEl.value) || 0) || 0;
+  const lock = fixed || big || amount > 0;
+  const from = document.getElementById(ruleFieldId(scope, 'from'));
+  const extra = document.getElementById(ruleFieldId(scope, 'extra'));
+  if (from) from.disabled = lock;
+  if (extra) extra.disabled = lock;
 }
 function ruleCardHtml(rule) {
   const id = esc(rule.id);
   const fixed = !!rule.fixed;
+  const big = rule.class_type === 'big';
+  const amount = Number(rule.amount) || 0;
+  const lock = fixed || big || amount > 0;
   const used = ruleUsage(rule.id);
-  const usedText = used ? ('使用中：' + used + ' 节课') : '还没被使用';
-  return '<div class="rule-card" data-id="' + id + '">' +
-    '<div class="rule-top">' +
-      '<input type="text" id="rule-name-' + id + '" value="' + esc(rule.name) + '" maxlength="24" autocomplete="off">' +
-      '<label><input type="checkbox" id="rule-fixed-' + id + '"' + (fixed ? ' checked' : '') +
-        ' onchange="syncFixedInputs(\'' + id + '\')"> 课时费固定</label>' +
-      '<select id="rule-type-' + id + '">' +
-        '<option value="small"' + (rule.class_type === 'big' ? '' : ' selected') + '>小班课</option>' +
-        '<option value="big"' + (rule.class_type === 'big' ? ' selected' : '') + '>大班课</option>' +
-      '</select>' +
-      '<span class="rule-tag">' + esc(ruleTypeText(rule)) + (fixed ? ' · 固定' : '') + '</span>' +
+  const usedHtml = used ? '使用中：<b>' + used + '</b> 节课' : '还没被使用';
+  return '<article class="rule-card" data-id="' + id + '">' +
+    '<div class="rule-grid">' +
+      '<label class="field"><span>规则名</span>' +
+        '<input type="text" id="rule-name-' + id + '" value="' + esc(rule.name) + '" maxlength="24" autocomplete="off">' +
+      '</label>' +
+      '<label class="field"><span>每节课金额（元，可空）</span>' +
+        '<input type="number" min="0" step="0.01" id="rule-amount-' + id + '" value="' + (amount ? esc(amount) : '') +
+          '" placeholder="留空 = 按单价×时长" oninput="syncRuleInputs(\'' + id + '\')">' +
+      '</label>' +
+      '<label class="field"><span>班型</span>' +
+        '<select id="rule-type-' + id + '" onchange="syncRuleInputs(\'' + id + '\')">' +
+          '<option value="small"' + (big ? '' : ' selected') + '>小班课</option>' +
+          '<option value="big"' + (big ? ' selected' : '') + '>大班课</option>' +
+        '</select>' +
+      '</label>' +
+      '<label class="check-field"><input type="checkbox" id="rule-fixed-' + id + '"' + (fixed ? ' checked' : '') +
+        ' onchange="syncRuleInputs(\'' + id + '\')"> 课时费固定</label>' +
+      '<div class="field" style="grid-column:span 2"><span>人头加价</span><span class="nums">' +
+        '从第 <input type="number" min="1" step="1" id="rule-from-' + id + '" value="' + esc(rule.start_from) + '"' +
+          (lock ? ' disabled' : '') + '> 人起，每多 1 人加 ' +
+        '<input type="number" min="0" step="1" id="rule-extra-' + id + '" value="' + esc(rule.extra_per_student) + '"' +
+          (lock ? ' disabled' : '') + '> 元</span></div>' +
     '</div>' +
-    '<div class="rule-bottom">' +
-      '<label>从第 <input type="number" min="1" step="1" id="rule-from-' + id + '" value="' + esc(rule.start_from) + '"' +
-        (fixed ? ' disabled' : '') + '> 人起</label>' +
-      '<label>每多 1 人加 <input type="number" min="0" step="1" id="rule-extra-' + id + '" value="' + esc(rule.extra_per_student) + '"' +
-        (fixed ? ' disabled' : '') + '> 元</label>' +
-      '<span class="hint">' + usedText + '</span>' +
+    '<div class="rule-foot">' +
+      '<span class="chip">' + esc(ruleSummary(rule)) + '</span>' +
+      '<span class="usage">' + usedHtml + '</span>' +
       '<span class="rule-actions">' +
         '<button class="btn" onclick="saveRule(\'' + id + '\')">保存</button>' +
         '<button class="btn danger" onclick="deleteRule(\'' + id + '\')">删除</button>' +
       '</span>' +
-    '</div></div>';
+    '</div></article>';
 }
 function renderRulesView() {
   const list = document.getElementById('rule-list');
   const errorBox = document.getElementById('rules-error');
+  const countChip = document.getElementById('rules-count');
+  if (countChip) countChip.textContent = (rulesState.rules || []).length + ' 条';
   if (errorBox) {
     if (rulesState.error) { errorBox.textContent = rulesState.error; errorBox.style.display = 'block'; }
     else { errorBox.textContent = ''; errorBox.style.display = 'none'; }
   }
   if (!list) return;
   if (!rulesState.rules.length) {
-    list.innerHTML = '<div class="rule-empty">还没有课时费规则。<br>' +
-      '<span class="hint">在上面填个名字点「添加规则」就行；之后在老师的「按天查看 / 全部记录」里给课选规则。</span></div>';
+    list.innerHTML = '<div class="rule-empty"><div class="big">还没有课时费规则</div>' +
+      '在上面填个名字点「添加规则」就行；之后在老师的「按天查看 / 全部记录」里给课选规则。</div>';
     return;
   }
   list.innerHTML = rulesState.rules.map(ruleCardHtml).join('');
@@ -5250,16 +5351,18 @@ function postRules(action, payload, onOk) {
   });
 }
 function ruleFromInputs(scope) {
-  const isNew = scope === 'new';
-  const nameInput = document.getElementById(isNew ? 'new-rule-name' : 'rule-name-' + scope);
-  const fixedBox = document.getElementById(isNew ? 'new-rule-fixed' : 'rule-fixed-' + scope);
-  const typeBox = document.getElementById(isNew ? 'new-rule-type' : 'rule-type-' + scope);
-  const fromBox = document.getElementById(isNew ? 'new-rule-from' : 'rule-from-' + scope);
-  const extraBox = document.getElementById(isNew ? 'new-rule-extra' : 'rule-extra-' + scope);
+  const read = function (name) { return document.getElementById(ruleFieldId(scope, name)); };
+  const nameInput = read('name');
+  const fixedBox = read('fixed');
+  const typeBox = read('type');
+  const amountBox = read('amount');
+  const fromBox = read('from');
+  const extraBox = read('extra');
   return {
     name: String((nameInput && nameInput.value) || '').trim(),
     fixed: !!(fixedBox && fixedBox.checked),
     class_type: (typeBox && typeBox.value) === 'big' ? 'big' : 'small',
+    amount: Number((amountBox && amountBox.value) || 0) || 0,
     start_from: Number((fromBox && fromBox.value) || 1) || 1,
     extra_per_student: Number((extraBox && extraBox.value) || 0) || 0
   };
@@ -5269,7 +5372,9 @@ function createRule() {
   if (!rule.name) { showToast('先给规则起个名字'); return null; }
   return postRules('create', { rule: rule }, function (data) {
     const nameInput = document.getElementById('new-rule-name');
+    const amountInput = document.getElementById('new-rule-amount');
     if (nameInput) nameInput.value = '';
+    if (amountInput) { amountInput.value = ''; syncRuleInputs('new'); }
     showToast(data.message || '已添加规则');
   });
 }
@@ -5319,8 +5424,12 @@ renderRulesView();
     if (event.key === 'Enter') createRule();
   });
   const newRuleFixed = document.getElementById('new-rule-fixed');
-  if (newRuleFixed && newRuleFixed.addEventListener) newRuleFixed.addEventListener('change', function () { syncFixedInputs('new'); });
-  syncFixedInputs('new');
+  if (newRuleFixed && newRuleFixed.addEventListener) newRuleFixed.addEventListener('change', function () { syncRuleInputs('new'); });
+  const newRuleType = document.getElementById('new-rule-type');
+  if (newRuleType && newRuleType.addEventListener) newRuleType.addEventListener('change', function () { syncRuleInputs('new'); });
+  const newRuleAmount = document.getElementById('new-rule-amount');
+  if (newRuleAmount && newRuleAmount.addEventListener) newRuleAmount.addEventListener('input', function () { syncRuleInputs('new'); });
+  syncRuleInputs('new');
   const dialogOk = document.getElementById('dialog-ok');
   if (dialogOk && dialogOk.addEventListener) dialogOk.addEventListener('click', function () { dialogConfirm(); });
   const dialogCancelBtn = document.getElementById('dialog-cancel');

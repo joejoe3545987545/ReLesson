@@ -264,13 +264,19 @@ def run() -> bool:
         check("规则摘要", "初中" in lesson.pricing_summary(pricing))
         check("体检提示未设单价", any("未设置" in i for i in lesson.check_pricing(db, zero_pricing)))
 
-        print("[8.1] 命名课时费规则（大班/小班、固定、人头加价）")
+        print("[8.1] 命名课时费规则（大班/小班、固定、每节金额、人头加价）")
         rule_data = lesson.normalize_pricing_rules({"rules": [
             {"name": "大班笔试", "fixed": True, "class_type": "big"},
             {"name": "小班加价", "class_type": "small", "start_from": 2, "extra_per_student": 50},
+            {"name": "大班按节", "class_type": "big", "amount": 300},
         ]})
-        check("规则库归一化", [r["name"] for r in rule_data["rules"]] == ["大班笔试", "小班加价"], str(rule_data))
+        check("规则库归一化", [r["name"] for r in rule_data["rules"]] == ["大班笔试", "小班加价", "大班按节"], str(rule_data))
         check("规则自动分配 id", all(r["id"].startswith("r") for r in rule_data["rules"]))
+        check("规则金额归一化", rule_data["rules"][2]["amount"] == 300.0, str(rule_data["rules"][2]))
+        check("没填金额默认 0", rule_data["rules"][1]["amount"] == 0.0, str(rule_data["rules"][1]))
+        check("拒绝负的规则金额", raises(lambda: lesson.normalize_pricing_rules({"rules": [
+            {"name": "x", "amount": -5}
+        ]}), lesson.ValidationError))
         check("拒绝重名规则", raises(lambda: lesson.normalize_pricing_rules({"rules": [
             {"name": "同名"}, {"name": "同名"}
         ]}), lesson.ValidationError))
@@ -293,14 +299,14 @@ def run() -> bool:
         lesson.save_pricing_rules(rule_data, rules_root)
         check("规则库落盘", (rules_root / "pricing_rules.json").is_file())
         loaded_rules = lesson.load_pricing_rules(rules_root)
-        check("规则库读回来", len(loaded_rules["rules"]) == 2 and not loaded_rules.get("error"), str(loaded_rules))
+        check("规则库读回来", len(loaded_rules["rules"]) == 3 and not loaded_rules.get("error"), str(loaded_rules))
         check("规则库备份", (rules_root / "pricing_rules.json.bak").exists())
 
         rules_data_dir = rules_root / "data"
         rules_data_dir.mkdir(parents=True, exist_ok=True)
         lesson.save_pricing(pricing, rules_data_dir)
         with_rules = lesson.load_pricing(rules_data_dir)
-        check("load_pricing 带上规则", len(with_rules.get("rules") or []) == 2, str(with_rules.get("rules")))
+        check("load_pricing 带上规则", len(with_rules.get("rules") or []) == 3, str(with_rules.get("rules")))
         with_rules_saved = dict(with_rules)
         lesson.save_pricing(with_rules_saved, rules_data_dir)
         raw_pricing = json.loads((rules_data_dir / "pricing.json").read_text(encoding="utf-8"))
@@ -308,6 +314,7 @@ def run() -> bool:
 
         big_rule = rule_data["rules"][0]
         small_rule = rule_data["rules"][1]
+        amount_rule = rule_data["rules"][2]
         rule_pricing = lesson.normalize_pricing({"tiers": [
             {"id": "junior", "grades": ["初二"], "hourly": 100, "group": {"start_from": 2, "extra_per_student": 0}}
         ]})
@@ -321,6 +328,26 @@ def run() -> bool:
         check("固定规则不加人头费", fixed_price["total"] == 200.0 and fixed_price["extra"] == 0.0, str(fixed_price))
         check("大班课整班算 1 组", fixed_price["headcount"] == 1, str(fixed_price["headcount"]))
         check("规则信息带在结果里", fixed_price["rule"]["name"] == "大班笔试", str(fixed_price.get("rule")))
+        # 大班课就算不固定、起始人数填 1，也不能按人头加钱
+        open_big = lesson.normalize_rule({"name": "大班不固定", "class_type": "big",
+                                          "start_from": 1, "extra_per_student": 50})
+        rule_pricing["rules"] = rule_data["rules"] + [open_big]
+        open_big_price = lesson.compute_price({**three, "rule": open_big["id"]}, rule_pricing)
+        check("大班课多人也不加钱", open_big_price["extra"] == 0.0 and open_big_price["total"] == 200.0,
+              str(open_big_price))
+        # 规则写了每节课金额：不看时长、不看人数、不用年级
+        amount_price = lesson.compute_price({**three, "rule": amount_rule["id"]}, rule_pricing)
+        check("规则金额直接生效", amount_price["total"] == 300.0 and amount_price["extra"] == 0.0, str(amount_price))
+        amount_short = lesson.compute_price(
+            {**three, "rule": amount_rule["id"], "start": "14:00", "end": "15:00"}, rule_pricing
+        )
+        check("规则金额不看时长", amount_short["total"] == 300.0, str(amount_short))
+        amount_no_grade = lesson.compute_price(
+            {**three, "rule": amount_rule["id"], "grade": ""}, rule_pricing
+        )
+        check("填了规则金额没年级也能算", amount_no_grade["total"] == 300.0 and not amount_no_grade["reason"],
+              str(amount_no_grade))
+        rule_pricing["rules"] = rule_data["rules"]
         missing_price = lesson.compute_price({**three, "rule": "r-gone"}, rule_pricing)
         check("规则删了回退年级段", missing_price["total"] == 200.0 and missing_price["rule_missing"] is True,
               str(missing_price))

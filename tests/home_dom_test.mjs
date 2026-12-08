@@ -65,10 +65,12 @@ function loadHome(data) {
     'open-rules': { style: {}, addEventListener() {} },
     'back-teachers': { style: {}, addEventListener() {} },
     'rule-list': { innerHTML: '' },
+    'rules-count': { textContent: '' },
     'rules-error': { textContent: '', style: {} },
     'new-rule-name': { value: '', addEventListener() {} },
     'new-rule-fixed': { checked: false, addEventListener() {} },
-    'new-rule-type': { value: 'small' },
+    'new-rule-type': { value: 'small', addEventListener() {} },
+    'new-rule-amount': { value: '', addEventListener() {} },
     'new-rule-from': { value: '2', disabled: false },
     'new-rule-extra': { value: '0', disabled: false },
   };
@@ -220,13 +222,13 @@ try {
     check('请求失败有提示', elements['toast'].textContent.indexOf('操作失败') === 0, elements['toast'].textContent);
   }
 
-  // 6. 课时费规则面板：渲染、新建、固定时禁用加价项、删除确认
+  // 6. 课时费规则面板：渲染、新建、固定/大班/金额时禁用加价项、删除确认
   {
     const withRules = Object.assign({}, fixture, {
       pricingRules: {
         rules: [
-          { id: 'rbig', name: '大班笔试', fixed: true, class_type: 'big', start_from: 2, extra_per_student: 0 },
-          { id: 'rsmall', name: '小班加价', fixed: false, class_type: 'small', start_from: 2, extra_per_student: 50 },
+          { id: 'rbig', name: '大班笔试', fixed: true, class_type: 'big', amount: 300, start_from: 2, extra_per_student: 0 },
+          { id: 'rsmall', name: '小班加价', fixed: false, class_type: 'small', amount: 0, start_from: 2, extra_per_student: 50 },
         ],
         usage: { rbig: 3 },
         error: '',
@@ -235,38 +237,59 @@ try {
     const { sandbox, elements, calls } = loadHome(withRules);
     sandbox.showRules(true);
     check('切到规则面板', elements['rules-view'].hidden === false && elements['teacher-view'].hidden === true);
+    check('规则条数徽标', elements['rules-count'].textContent === '2 条', elements['rules-count'].textContent);
     check('规则卡片渲染', elements['rule-list'].innerHTML.indexOf('大班笔试') >= 0
       && elements['rule-list'].innerHTML.indexOf('小班加价') >= 0, elements['rule-list'].innerHTML.slice(0, 120));
-    check('规则卡片显示使用中', elements['rule-list'].innerHTML.indexOf('使用中：3 节课') >= 0, elements['rule-list'].innerHTML.slice(0, 400));
-    check('固定规则的两个加价项禁用',
-      elements['rule-list'].innerHTML.indexOf('id="rule-from-rbig" value="2" disabled') >= 0,
+    check('规则卡片显示使用中', elements['rule-list'].innerHTML.indexOf('使用中：<b>3</b> 节课') >= 0,
+      elements['rule-list'].innerHTML.slice(0, 400));
+    check('金额规则显示金额', elements['rule-list'].innerHTML.indexOf('value="300"') >= 0,
       elements['rule-list'].innerHTML.slice(0, 600));
+    check('固定/大班/金额的规则加价项禁用',
+      elements['rule-list'].innerHTML.indexOf('id="rule-from-rbig" value="2" disabled') >= 0,
+      elements['rule-list'].innerHTML.slice(0, 900));
+    check('小班规则加价项可编辑',
+      elements['rule-list'].innerHTML.indexOf('id="rule-from-rsmall" value="2">') >= 0,
+      elements['rule-list'].innerHTML.slice(0, 900));
     sandbox.showRules(false);
     check('返回老师列表', elements['rules-view'].hidden === true && elements['teacher-view'].hidden === false);
 
-    // 新建：填名字 → create 请求体
+    // 新建：勾固定 → 加价项禁用；取消 → 恢复
     elements['new-rule-name'].value = '面试大班';
     elements['new-rule-fixed'].checked = true;
     elements['new-rule-type'].value = 'big';
-    sandbox.syncFixedInputs('new');
+    sandbox.syncRuleInputs('new');
     check('勾固定后新建表单的加价项禁用',
       elements['new-rule-from'].disabled === true && elements['new-rule-extra'].disabled === true);
     elements['new-rule-fixed'].checked = false;
-    sandbox.syncFixedInputs('new');
-    check('取消固定后恢复可编辑',
+    elements['new-rule-type'].value = 'small';
+    sandbox.syncRuleInputs('new');
+    check('取消固定且小班时恢复可编辑',
       elements['new-rule-from'].disabled === false && elements['new-rule-extra'].disabled === false);
+    elements['new-rule-type'].value = 'big';
+    sandbox.syncRuleInputs('new');
+    check('只选大班课也禁用加价项',
+      elements['new-rule-from'].disabled === true && elements['new-rule-extra'].disabled === true);
+    elements['new-rule-type'].value = 'small';
+    elements['new-rule-amount'].value = '260';
+    sandbox.syncRuleInputs('new');
+    check('填了每节课金额也禁用加价项',
+      elements['new-rule-from'].disabled === true && elements['new-rule-extra'].disabled === true);
+    elements['new-rule-amount'].value = '';
 
-    calls.nextRules = [{ id: 'rnew', name: '面试大班', fixed: true, class_type: 'big', start_from: 2, extra_per_student: 0 }];
-    elements['new-rule-fixed'].checked = true;
+    // 新建：金额带进请求体
+    calls.nextRules = [{ id: 'rnew', name: '面试大班', fixed: false, class_type: 'big', amount: 260, start_from: 2, extra_per_student: 0 }];
+    elements['new-rule-type'].value = 'big';
+    elements['new-rule-amount'].value = '260';
     await sandbox.createRule();
     await tick();
     const createPost = calls.fetches.find((f) => f.body && f.body.action === 'create');
     check('新建规则请求体',
       Boolean(createPost) && createPost.url.indexOf('/api/pricing-rules') >= 0
-      && createPost.body.rule.name === '面试大班' && createPost.body.rule.fixed === true
-      && createPost.body.rule.class_type === 'big',
+      && createPost.body.rule.name === '面试大班' && createPost.body.rule.class_type === 'big'
+      && createPost.body.rule.amount === 260,
       JSON.stringify(createPost && createPost.body));
-    check('新建后清空输入', elements['new-rule-name'].value === '');
+    check('新建后清空名字和金额',
+      elements['new-rule-name'].value === '' && elements['new-rule-amount'].value === '');
     check('新建后列表刷新', elements['rule-list'].innerHTML.indexOf('面试大班') >= 0, elements['rule-list'].innerHTML.slice(0, 200));
 
     // 空名字不请求
