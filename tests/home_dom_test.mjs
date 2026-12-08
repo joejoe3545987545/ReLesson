@@ -282,8 +282,8 @@ try {
         rules: [
           { id: 'rbig', name: '大班笔试', fixed: true, class_type: 'big', amount: 300, start_from: 2, extra_per_student: 0 },
           { id: 'rsmall', name: '小班加价', fixed: false, class_type: 'small', amount: 0, start_from: 2, extra_per_student: 50 },
-          { id: 'rgrade', name: '按年级小班', fixed: false, class_type: 'small', amount: 0,
-            rates: [{ grade: '初二', hourly: 150 }, { grade: '初三', hourly: 180 }], start_from: 2, extra_per_student: 50 },
+          { id: 'rgrade', name: '按段小班', fixed: false, class_type: 'small', amount: 0,
+            rates: [{ grade: '初中', hourly: 150 }, { grade: '高中', hourly: 180 }], start_from: 2, extra_per_student: 50 },
         ],
         usage: { rbig: 3 },
         error: '',
@@ -312,9 +312,9 @@ try {
     check('小班规则加价项可编辑',
       elements['rule-list'].innerHTML.indexOf('id="rule-from-rsmall" value="2">') >= 0,
       elements['rule-list'].innerHTML.slice(0, 900));
-    check('按年级规则摘要写按年级', elements['rule-list'].innerHTML.indexOf('按年级 ¥150~180/时') >= 0,
+    check('按段规则摘要写按段', elements['rule-list'].innerHTML.indexOf('按段 ¥150~180/时') >= 0,
       elements['rule-list'].innerHTML.slice(0, 1200));
-    check('按年级规则卡片列出年级行',
+    check('按段规则卡片列出年级段行',
       elements['rule-list'].innerHTML.indexOf('class="rate-row" data-scope="rgrade"') >= 0
       && elements['rule-list'].innerHTML.indexOf('value="180"') >= 0,
       elements['rule-list'].innerHTML.slice(0, 1600));
@@ -385,26 +385,26 @@ try {
 
     sandbox.addRateRow('new');
     sandbox.addRateRow('new');
-    check('加行自动挑还没用过的年级', box._rows.length === 2 && box._rows[0].grade === '一年级' && box._rows[1].grade === '二年级',
+    check('加行自动挑还没用过的年级段', box._rows.length === 2 && box._rows[0].grade === '小学' && box._rows[1].grade === '初中',
       JSON.stringify(box._rows.map((row) => row.grade)));
-    box._rows[0].grade = '初二';
+    box._rows[0].grade = '初中';
     box._rows[0].hourly = 150;
-    box._rows[1].grade = '初三';
+    box._rows[1].grade = '高中';
     box._rows[1].hourly = 180;
     const read = sandbox.readRateRows('new');
-    check('读回填好的年级单价',
-      read.length === 2 && read[0].grade === '初二' && read[0].hourly === 150 && read[1].hourly === 180,
+    check('读回填好的段单价',
+      read.length === 2 && read[0].grade === '初中' && read[0].hourly === 150 && read[1].hourly === 180,
       JSON.stringify(read));
 
-    elements['new-rule-name'].value = '小班按年级';
-    calls.nextRules = [{ id: 'rnew', name: '小班按年级', fixed: false, class_type: 'small', amount: 0,
+    elements['new-rule-name'].value = '小班按段';
+    calls.nextRules = [{ id: 'rnew', name: '小班按段', fixed: false, class_type: 'small', amount: 0,
       rates: read, start_from: 2, extra_per_student: 0 }];
     await sandbox.createRule();
     await tick();
     const createPost = calls.fetches.find((f) => f.body && f.body.action === 'create');
-    check('新建请求体带按年级单价', Boolean(createPost)
+    check('新建请求体带按段单价', Boolean(createPost)
       && createPost.body.rule.rates.length === 2
-      && createPost.body.rule.rates[0].grade === '初二'
+      && createPost.body.rule.rates[0].grade === '初中'
       && createPost.body.rule.rates[0].hourly === 150,
       JSON.stringify(createPost && createPost.body));
     check('新建后清空年级行', box._rows.length === 0, JSON.stringify(box._rows.length));
@@ -420,7 +420,9 @@ try {
     check('大班课的说明文案跟着换', elements['new-rule-pay-hint'].textContent.indexOf('整班') >= 0,
       elements['new-rule-pay-hint'].textContent);
     sandbox.setRuleType('new', 'small');
-    check('切回小班课说明文案跟着换', elements['new-rule-pay-hint'].textContent.indexOf('按年级') >= 0,
+    check('切回小班课说明文案跟着换',
+      elements['new-rule-pay-hint'].textContent.indexOf('小学') >= 0
+      && elements['new-rule-pay-hint'].textContent.indexOf('初中') >= 0,
       elements['new-rule-pay-hint'].textContent);
   }
 

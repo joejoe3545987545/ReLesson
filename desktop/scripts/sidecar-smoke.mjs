@@ -158,7 +158,7 @@ try {
         name: "小班按年级",
         class_type: "small",
         fixed: true,
-        rates: [{ grade: "初二", hourly: 150 }, { grade: "初三", hourly: 180 }],
+        rates: [{ grade: "初中", hourly: 150 }, { grade: "高中", hourly: 180 }],
       },
     }),
   });

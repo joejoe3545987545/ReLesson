@@ -22,10 +22,14 @@ const RULES = [
   { id: 'rsmall', name: '小班加价', fixed: false, class_type: 'small', amount: 0, start_from: 2, extra_per_student: 50 },
   { id: 'rbigopen', name: '大班不固定', fixed: false, class_type: 'big', amount: 0, start_from: 1, extra_per_student: 30 },
   { id: 'ramount', name: '大班 150/时', fixed: false, class_type: 'big', amount: 150, start_from: 2, extra_per_student: 0 },
-  { id: 'rgrade', name: '按年级小班', fixed: false, class_type: 'small', amount: 0,
-    rates: [{ grade: '初二', hourly: 150 }, { grade: '初三', hourly: 180 }], start_from: 2, extra_per_student: 50 }
+  { id: 'rgrade', name: '按段小班', fixed: false, class_type: 'small', amount: 0,
+    rates: [{ grade: '初中', hourly: 150 }, { grade: '高中', hourly: 180 }], start_from: 2, extra_per_student: 50 }
 ];
-const TIER = { id: 'junior', name: '初中', grades: ['初二', '高一'], hourly: 100, group: { start_from: 2, extra_per_student: 0 } };
+const TIERS = [
+  { id: 'primary', name: '小学', grades: ['六年级'], hourly: 80, group: { start_from: 2, extra_per_student: 0 } },
+  { id: 'junior', name: '初中', grades: ['初二', '初三'], hourly: 100, group: { start_from: 2, extra_per_student: 0 } },
+  { id: 'senior', name: '高中', grades: ['高一'], hourly: 200, group: { start_from: 2, extra_per_student: 0 } },
+];
 
 function load(options = {}) {
   const html = readFileSync(gallery, 'utf8');
@@ -37,7 +41,7 @@ function load(options = {}) {
   const elements = { 'day-rule-select': { value: options.dayRuleValue || '' } };
   const sandbox = {
     document: { getElementById: (id) => elements[id] || null },
-    PRICING: { tiers: [TIER], rules: options.rules || RULES },
+    PRICING: { tiers: TIERS, rules: options.rules || RULES },
     DATA: { records: options.records || [], token: '' },
     currentDate: options.currentDate || '2026-11-13',
     money(v) { return v === null || v === undefined ? '待定价' : '¥' + Number(v).toFixed(2).replace(/\.00$/, ''); },
@@ -47,7 +51,10 @@ function load(options = {}) {
       return p(r.end) - p(r.start);
     },
     tierForGrade(grade) {
-      return (TIER.grades || []).indexOf(grade) !== -1 ? TIER : null;
+      for (const tier of TIERS) {
+        if ((tier.grades || []).indexOf(grade) !== -1) return tier;
+      }
+      return null;
     },
     showToast(text) { calls.toasts.push(text); },
     render() { calls.renders += 1; },
@@ -116,21 +123,21 @@ const record = (over = {}) => Object.assign(
   check('大班按金额也不按人头', manyPeople.total === 300 && manyPeople.extra === 0, JSON.stringify(manyPeople));
 }
 
-// 4.2 小班课按年级设每小时课时费：有该年级就用，没有回落到年级段单价
+// 4.2 小班课按小学/初中/高中设每小时课时费：有这个段就用，没有回落到年级段单价
 {
   const { sandbox } = load();
   const g2 = sandbox.priceOf(record({ rule: 'rgrade' }));
-  check('按年级取单价（初二 150）', g2.base === 300 && g2.total === 400, JSON.stringify(g2));
-  check('按年级单价来源标成规则单价', g2.tier === '规则单价', String(g2.tier));
-  const g3 = sandbox.priceOf(record({ rule: 'rgrade', grade: '初三' }));
-  check('按年级取单价（初三 180）', g3.base === 360 && g3.total === 460, JSON.stringify(g3));
-  const fallback = sandbox.priceOf(record({ rule: 'rgrade', grade: '高一' }));
-  check('没设的年级回落到年级段', fallback.base === 200 && fallback.tier === '初中' && fallback.total === 300,
+  check('按段取单价（初二 → 初中 150）', g2.base === 300 && g2.total === 400, JSON.stringify(g2));
+  check('按段单价来源标成规则单价', g2.tier === '规则单价', String(g2.tier));
+  const g3 = sandbox.priceOf(record({ rule: 'rgrade', grade: '高一' }));
+  check('按段取单价（高一 → 高中 180）', g3.base === 360 && g3.total === 460, JSON.stringify(g3));
+  const fallback = sandbox.priceOf(record({ rule: 'rgrade', grade: '六年级' }));
+  check('没设的段回落到年级段', fallback.base === 160 && fallback.tier === '小学' && fallback.total === 260,
     JSON.stringify(fallback));
   const summary = sandbox.ruleShortText(sandbox.ruleById('rgrade'));
-  check('规则摘要写按年级', summary.indexOf('按年级') >= 0 && summary.indexOf('150') >= 0, summary);
+  check('规则摘要写按段', summary.indexOf('按段') >= 0 && summary.indexOf('150') >= 0, summary);
   const hint = sandbox.ruleHintText(sandbox.ruleById('rgrade'));
-  check('规则提示列出每个年级', hint.indexOf('初二') >= 0 && hint.indexOf('初三') >= 0 && hint.indexOf('180') >= 0, hint);
+  check('规则提示列出每个段', hint.indexOf('初中') >= 0 && hint.indexOf('高中') >= 0 && hint.indexOf('180') >= 0, hint);
   const bigAmountShort = sandbox.ruleShortText(sandbox.ruleById('ramount'));
   check('大班金额规则摘要不变', bigAmountShort.indexOf('¥150/时') >= 0, bigAmountShort);
 }

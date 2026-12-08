@@ -347,31 +347,34 @@ def run() -> bool:
         )
         check("填了规则金额没年级也能算", amount_no_grade["total"] == 600.0 and not amount_no_grade["reason"],
               str(amount_no_grade))
-        # 小班课按年级设每小时课时费：有就用，没有就回落到年级段单价
-        graded = lesson.normalize_rule({"name": "小班按年级", "class_type": "small",
-                                        "rates": [{"grade": "初二", "hourly": 150},
-                                                  {"grade": "小六", "hourly": 90},
-                                                  {"grade": "初三", "hourly": 0}]})
-        check("按年级单价按年级顺序归一化", [r["grade"] for r in graded["rates"]] == ["六年级", "初二"],
+        # 小班课按小学 / 初中 / 高中三段设每小时课时费：有这个段就用，没有就回落到年级段单价
+        graded = lesson.normalize_rule({"name": "小班按段", "class_type": "small",
+                                        "rates": [{"grade": "小六", "hourly": 90},
+                                                  {"grade": "高中", "hourly": 180},
+                                                  {"grade": "初中", "hourly": 0}]})
+        check("按段单价按小学/初中/高中排序", [r["grade"] for r in graded["rates"]] == ["小学", "高中"],
               str(graded["rates"]))
-        check("金额为 0 的年级不落库", len(graded["rates"]) == 2, str(graded["rates"]))
-        check("拒绝重复年级", raises(lambda: lesson.normalize_rule({"name": "重复", "rates": [
-            {"grade": "初一", "hourly": 100}, {"grade": "初一", "hourly": 120}]}), lesson.ValidationError))
-        check("拒绝不认识的年级", raises(lambda: lesson.normalize_rule({"name": "怪年级", "rates": [
+        check("金额为 0 的段不落库", len(graded["rates"]) == 2, str(graded["rates"]))
+        check("年级会落到对应段", lesson.normalize_rule({"name": "落段", "rates": [
+            {"grade": "初二", "hourly": 150}]})["rates"] == [{"grade": "初中", "hourly": 150.0}],
+              str(lesson.normalize_rule({"name": "落段2", "rates": [{"grade": "初二", "hourly": 150}]})))
+        check("拒绝重复年级段", raises(lambda: lesson.normalize_rule({"name": "重复", "rates": [
+            {"grade": "初中", "hourly": 100}, {"grade": "初二", "hourly": 120}]}), lesson.ValidationError))
+        check("拒绝不认识的年级段", raises(lambda: lesson.normalize_rule({"name": "怪段", "rates": [
             {"grade": "大学", "hourly": 100}]}), lesson.ValidationError))
         rule_pricing["rules"] = rule_data["rules"] + [graded]
-        graded_price = lesson.compute_price({**three, "rule": graded["id"]}, rule_pricing)
-        check("小班按年级取每小时单价", graded_price["total"] == 300.0 and graded_price["hourly"] == 150.0,
-              str(graded_price))
-        check("按年级单价的单价来源", graded_price["tier"] == "规则单价", str(graded_price["tier"]))
-        graded_other = lesson.compute_price({**three, "rule": graded["id"], "grade": "初三"}, rule_pricing)
-        check("没设的年级回落到年级段", graded_other["total"] == 200.0 and graded_other["hourly"] == 100.0,
+        graded_price = lesson.compute_price({**three, "rule": graded["id"], "grade": "六年级"}, rule_pricing)
+        check("按年级段取每小时单价（六年级 → 小学 90）",
+              graded_price["total"] == 180.0 and graded_price["hourly"] == 90.0, str(graded_price))
+        check("按段单价的单价来源", graded_price["tier"] == "规则单价", str(graded_price["tier"]))
+        graded_other = lesson.compute_price({**three, "rule": graded["id"]}, rule_pricing)
+        check("没设的段回落到年级段", graded_other["total"] == 200.0 and graded_other["hourly"] == 100.0,
               str(graded_other))
-        graded_fixed = lesson.normalize_rule({"name": "小班按年级固定", "class_type": "small", "fixed": True,
-                                              "rates": [{"grade": "初二", "hourly": 150}]})
+        graded_fixed = lesson.normalize_rule({"name": "小班按段固定", "class_type": "small", "fixed": True,
+                                              "rates": [{"grade": "初中", "hourly": 150}]})
         rule_pricing["rules"] = rule_data["rules"] + [graded, graded_fixed]
         graded_fixed_price = lesson.compute_price({**three, "rule": graded_fixed["id"]}, rule_pricing)
-        check("按年级单价 + 固定不加人头费", graded_fixed_price["total"] == 300.0 and graded_fixed_price["extra"] == 0.0,
+        check("按段单价 + 固定不加人头费", graded_fixed_price["total"] == 300.0 and graded_fixed_price["extra"] == 0.0,
               str(graded_fixed_price))
         rule_pricing["rules"] = rule_data["rules"]
         rule_pricing["rules"] = rule_data["rules"]
@@ -970,11 +973,11 @@ def run() -> bool:
             status, body = http_get("/api/pricing-rules", {"X-ReLesson-Token": "t0k"})
             check("规则接口：列表", status == 200 and len(json.loads(body)["rules"]) == 1, body[:120])
             status, body = http_post("/api/pricing-rules", {"action": "create", "rule": {
-                "name": "小班按年级", "class_type": "small", "fixed": True,
+                "name": "小班按段", "class_type": "small", "fixed": True,
                 "rates": [{"grade": "初二", "hourly": 150}]}}, {"X-ReLesson-Token": "t0k"})
             graded_body = json.loads(body)
-            check("规则接口：按年级每小时单价",
-                  status == 200 and graded_body["rules"][1]["rates"] == [{"grade": "初二", "hourly": 150.0}],
+            check("规则接口：按年级段每小时单价",
+                  status == 200 and graded_body["rules"][1]["rates"] == [{"grade": "初中", "hourly": 150.0}],
                   body[:160])
             graded_id = graded_body["rules"][1]["id"]
 
