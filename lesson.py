@@ -743,7 +743,7 @@ def default_tiers() -> list[dict]:
 
 
 def empty_pricing() -> dict:
-    return {"schema": 1, "updated_at": None, "tiers": default_tiers()}
+    return {"schema": 1, "updated_at": None, "default_rule": "", "tiers": default_tiers()}
 
 
 def _to_number(value, field: str, minimum: float = 0.0) -> float:
@@ -829,7 +829,15 @@ def normalize_pricing(payload) -> dict:
                     f"年级「{grade}」同时出现在「{owner[grade]}」和「{tier['name']}」，请只保留一处"
                 )
             owner[grade] = tier["name"]
-    return {"schema": 1, "updated_at": now_iso(), "tiers": tiers}
+    default_rule = str(payload.get("default_rule") or "").strip()
+    if len(default_rule) > 40:
+        raise ValidationError("默认课时费规则的编号太长（最多 40 个字符）")
+    return {
+        "schema": 1,
+        "updated_at": now_iso(),
+        "default_rule": default_rule,
+        "tiers": tiers,
+    }
 
 
 def load_pricing(data_dir, root=None) -> dict:
@@ -1034,6 +1042,16 @@ def find_rule(pricing: dict, rule_id) -> dict | None:
     return None
 
 
+def default_rule_of(pricing: dict | None) -> str:
+    """这位老师设的默认课时费规则；没设或规则被删了都返回空字符串。"""
+    if not pricing:
+        return ""
+    rule_id = str(pricing.get("default_rule") or "").strip()
+    if not rule_id:
+        return ""
+    return rule_id if find_rule(pricing, rule_id) else ""
+
+
 def rule_usage(root, roster: dict, defaults) -> dict[str, int]:
     """统计每条规则被多少节课引用（跨老师），主页删除前提示用。"""
     usage: dict[str, int] = {}
@@ -1192,6 +1210,9 @@ def pricing_summary(pricing: dict) -> str:
     rules = pricing.get("rules") or []
     if rules:
         parts.append(f"规则 {len(rules)} 条")
+    default_rule = find_rule(pricing, pricing.get("default_rule")) if pricing.get("default_rule") else None
+    if default_rule:
+        parts.append(f"默认规则：{default_rule['name']}")
     return "；".join(parts)
 
 
@@ -1324,6 +1345,7 @@ def add_record(
     note: str = "",
     force: bool = False,
     time_range=None,
+    rule=None,
 ) -> tuple[dict, list]:
     day = parse_date(date_value)
     if time_range:
@@ -1355,6 +1377,8 @@ def add_record(
         "created_at": now_iso(),
         "updated_at": now_iso(),
     }
+    if rule:
+        candidate["rule"] = str(rule).strip()
     warnings, conflicts = _check_conflicts(db, candidate)
     if conflicts and not force:
         raise ConflictError("；".join(conflicts) + "（确认要记录请加 --force）")
@@ -2234,7 +2258,7 @@ def parse_lesson_text(text: str, today: date | None = None) -> tuple[list[dict],
     return items, warnings
 
 
-def add_lessons_from_text(db: dict, text: str, today: date | None = None, force: bool = False):
+def add_lessons_from_text(db: dict, text: str, today: date | None = None, force: bool = False, rule=None):
     """一句话 → 多条课时记录，直接写进 db（调用方负责保存）。"""
     items, warnings = parse_lesson_text(text, today)
     records: list[dict] = []
@@ -2249,6 +2273,7 @@ def add_lessons_from_text(db: dict, text: str, today: date | None = None, force:
             grade=item["grade"],
             note=item["note"],
             force=force,
+            rule=rule,
         )
         records.append(record)
         warnings.extend(more)
@@ -3106,6 +3131,38 @@ GALLERY_TEMPLATE = r"""<!doctype html>
   .tier-card input { padding:6px 10px; border:1px solid var(--line); border-radius:6px; font:inherit; min-width:220px; margin-left:6px; }
   .tier-card input.mini { min-width:64px; width:74px; }
   .rules-actions { display:flex; gap:10px; align-items:center; margin-top:6px; flex-wrap:wrap; }
+  /* ── 规则管理页签 ── */
+  .rm-card { border:1px solid var(--line); border-radius:10px; padding:14px 16px; margin-bottom:12px; background:#fbfcfe; }
+  .rm-head { display:flex; align-items:baseline; gap:12px; flex-wrap:wrap; margin-bottom:10px; }
+  .rm-head b { font-size:14px; }
+  .rm-head .hint { flex:1 1 260px; }
+  .rm-actions { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+  .rm-select { padding:7px 10px; border:1px solid var(--line); border-radius:6px; font:inherit; background:#fff; min-width:260px; max-width:100%; }
+  .rm-now { margin-top:8px; }
+  .pie-wrap { display:flex; align-items:center; gap:26px; flex-wrap:wrap; }
+  .donut { width:168px; height:168px; flex:0 0 auto; }
+  .donut-total { font-size:22px; font-weight:700; fill:var(--accent); }
+  .donut-unit { font-size:11px; fill:var(--muted); }
+  .pie-empty { color:var(--muted); font-size:13px; padding:24px 8px; }
+  .pie-legend { flex:0 1 460px; min-width:240px; max-width:520px; }
+  .pie-row { display:flex; align-items:center; gap:8px; padding:4px 0; font-size:13px; }
+  .pie-dot { width:10px; height:10px; border-radius:50%; flex:0 0 auto; }
+  .pie-name { flex:1 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .pie-meta { color:var(--muted); font-size:12px; white-space:nowrap; }
+  .tier-fold { border:1px dashed var(--line); border-radius:10px; padding:10px 14px; margin-bottom:12px; background:#fff; }
+  .tier-fold summary { cursor:pointer; color:var(--muted); font-size:13px; }
+  .tier-fold[open] summary { margin-bottom:12px; }
+  .tier-fold .tier-card { margin-top:12px; }
+  /* ── 全部记录：规则筛选 ── */
+  .filter-trigger { min-width:150px; }
+  .filter-pop { width:280px; max-height:360px; overflow:auto; }
+  .filter-head { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:8px; }
+  .filter-head b { font-size:13px; }
+  .filter-actions { display:flex; gap:6px; }
+  .filter-actions .btn { padding:3px 8px; font-size:12px; }
+  .filter-list label { display:flex; align-items:center; gap:8px; padding:5px 0; font-size:13px; cursor:pointer; }
+  .filter-list input { margin:0; }
+  .filter-list .hint { margin-left:auto; }
   .range-bar { display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin-bottom:12px; }
   .range-widget { position:relative; }
   .range-trigger { min-width:230px; text-align:left; }
@@ -3176,7 +3233,7 @@ GALLERY_TEMPLATE = r"""<!doctype html>
     <button class="tab active" data-view="day">按天查看</button>
     <button class="tab" data-view="all">全部记录</button>
     <button class="tab" data-view="expense">报销</button>
-    <button class="tab" data-view="rules">年级单价</button>
+    <button class="tab" data-view="rules">规则管理</button>
     <span class="spacer"></span>
     <a class="btn" id="master-link" href="__MASTER_LINK__" rel="noopener">打开总表 Excel</a>
   </div>
@@ -3191,7 +3248,7 @@ GALLERY_TEMPLATE = r"""<!doctype html>
   <nav id="dates"></nav>
   <section class="panel" id="panel"></section>
 </main>
-<footer>数据在 lesson-tracker/data/lessons.json · 年级单价在 data/pricing.json · 课时费规则在数据根目录 pricing_rules.json · 本页由 lesson.py 自动生成 · 构建 __BUILD_ID__（__GENERATED_AT__）</footer>
+<footer>数据在 lesson-tracker/data/lessons.json · 默认规则与年级段兜底单价在 data/pricing.json · 课时费规则库在数据根目录 pricing_rules.json · 本页由 lesson.py 自动生成 · 构建 __BUILD_ID__（__GENERATED_AT__）</footer>
 <div class="toast" id="toast" style="display:none"></div>
 <div class="cal-pop" id="calpick" style="display:none"></div>
 <script type="application/json" id="lesson-data">__DATA_JSON__</script>
@@ -3347,6 +3404,39 @@ function ruleOptionsHtml(selectedId) {
       esc(ruleShortText(rule)) + '</option>';
   });
   return html;
+}
+// 一节课归到哪个桶：空规则 = 按年级段；规则被删了 = __gone__（饼图和筛选共用）
+function ruleBucketKey(record) {
+  const id = String((record && record.rule) || '');
+  if (!id) return '';
+  return ruleById(id) ? id : '__gone__';
+}
+function ruleBucketLabel(key) {
+  if (!key) return '按年级段';
+  if (key === '__gone__') return '规则已删除';
+  const rule = ruleById(key);
+  return rule ? rule.name : '规则已删除';
+}
+function ruleBuckets(records) {
+  const order = [];
+  const map = {};
+  (records || []).forEach(function (record) {
+    const key = ruleBucketKey(record);
+    if (!map[key]) {
+      map[key] = { key: key, label: ruleBucketLabel(key), sessions: 0, minutes: 0, hours: 0, share: 0 };
+      order.push(key);
+    }
+    map[key].sessions += 1;
+    map[key].minutes += duration(record);
+  });
+  const buckets = order.map(function (key) { return map[key]; });
+  const totalMinutes = buckets.reduce(function (sum, b) { return sum + b.minutes; }, 0);
+  buckets.forEach(function (b) {
+    b.hours = Math.round(b.minutes / 6) / 10;
+    b.share = totalMinutes > 0 ? b.minutes / totalMinutes : 0;
+  });
+  buckets.sort(function (a, b) { return b.minutes - a.minutes || a.label.localeCompare(b.label); });
+  return buckets;
 }
 function ruleSelectHtml(record) {
   const id = String((record && record.id) || '');
@@ -3619,12 +3709,16 @@ function priceSuffix(t) {
   return '';
 }
 function renderRateLine() {
-  const parts = (PRICING.tiers || []).map(function (t) {
+  const parts = [];
+  const defaultRule = ruleById(PRICING.default_rule);
+  if (defaultRule) parts.push('默认规则：' + defaultRule.name);
+  (PRICING.tiers || []).forEach(function (t) {
     if (Number(t.hourly) > 0) {
-      return t.name + ' ' + money(Number(t.hourly)) + '/时 · 第' + t.group.start_from + '人起 +' +
-        money(Number(t.group.extra_per_student)) + '/人';
+      parts.push(t.name + ' ' + money(Number(t.hourly)) + '/时 · 第' + t.group.start_from + '人起 +' +
+        money(Number(t.group.extra_per_student)) + '/人');
+    } else {
+      parts.push(t.name + ' 未设置');
     }
-    return t.name + ' 未设置';
   });
   const line = document.getElementById('rate-line');
   if (line) line.textContent = parts.join('　·　');
@@ -3728,6 +3822,7 @@ function rangeBar(recs, t, extra) {
         '</div></div>' +
       '</div>' +
     '</div>' +
+    ruleFilterBarHtml() +
     '<span class="hint">' + summary + '</span></div>';
 }
 /* RANGE-CAL-BEGIN */
@@ -3949,8 +4044,116 @@ function expenseTotalsByDay(recs) {
   });
   return { lodging: lodging, travels: travels, startAt: startAt, placements: placements };
 }
+/* RULE-FILTER-BEGIN */
+// 全部记录：只显示勾选的规则的课（默认全选）
+let ruleFilterAll = true;
+let ruleFilterKeys = {};
+let rulePopOpen = false;
+function ruleFilterActive() { return !ruleFilterAll; }
+function ruleVisible(record) { return ruleFilterAll || !!ruleFilterKeys[ruleBucketKey(record)]; }
+function ruleFilterKeysOf() {
+  const keys = [''];
+  RULES.forEach(function (rule) { keys.push(String(rule.id)); });
+  const hasGone = (DATA.records || []).some(function (r) { return !!r.rule && !ruleById(r.rule); });
+  if (hasGone) keys.push('__gone__');
+  return keys;
+}
+function ruleFilterCounts() {
+  const counts = {};
+  (DATA.records || []).forEach(function (record) {
+    const key = ruleBucketKey(record);
+    counts[key] = (counts[key] || 0) + 1;
+  });
+  return counts;
+}
+function ruleFilterLabel() {
+  if (ruleFilterAll) return '规则：全部';
+  const all = ruleFilterKeysOf();
+  const picked = all.filter(function (key) { return ruleFilterKeys[key]; });
+  if (!picked.length) return '规则：未选';
+  if (picked.length === all.length) return '规则：全部';
+  return '规则：' + picked.length + ' 条';
+}
+function rulePopHtml() {
+  const counts = ruleFilterCounts();
+  let html = '<div class="filter-head"><b>只看勾选的规则</b><span class="filter-actions">' +
+    '<button type="button" class="btn" onclick="selectAllRules()">全选</button>' +
+    '<button type="button" class="btn" onclick="clearRuleFilter()">清空</button></span></div>' +
+    '<div class="filter-list">';
+  ruleFilterKeysOf().forEach(function (key) {
+    const checked = ruleFilterAll || !!ruleFilterKeys[key];
+    html += '<label><input type="checkbox"' + (checked ? ' checked' : '') +
+      ' onchange="toggleRuleFilter(\'' + esc(key) + '\', this.checked)">' +
+      '<span>' + esc(ruleBucketLabel(key)) + '</span>' +
+      '<span class="hint">' + Number(counts[key] || 0) + ' 节</span></label>';
+  });
+  html += '</div>';
+  if (!RULES.length) html += '<div class="hint">还没有课时费规则，去老师主页的「课时费规则」新建。</div>';
+  return html;
+}
+function ruleFilterBarHtml() {
+  return '<div class="range-widget">' +
+    '<button type="button" class="btn range-trigger filter-trigger" id="rule-filter-trigger">' +
+      esc(ruleFilterLabel()) + '<span class="caret">▾</span></button>' +
+    '<div class="range-pop filter-pop" id="rule-pop"' + (rulePopOpen ? '' : ' style="display:none"') + '>' +
+      rulePopHtml() + '</div>' +
+  '</div>';
+}
+function toggleRuleFilter(key, on) {
+  if (ruleFilterAll) {
+    // 从「全选」切到自定义：先把其它键都当成已勾上，只把这一条拿掉/加上
+    ruleFilterAll = false;
+    ruleFilterKeys = {};
+    ruleFilterKeysOf().forEach(function (other) {
+      if (other !== key) ruleFilterKeys[other] = true;
+    });
+  }
+  if (on) ruleFilterKeys[key] = true;
+  else delete ruleFilterKeys[key];
+  if (ruleFilterKeysOf().every(function (other) { return ruleFilterKeys[other]; })) {
+    ruleFilterAll = true;
+    ruleFilterKeys = {};
+  }
+  rulePopOpen = true;
+  renderPanel();
+}
+function selectAllRules() {
+  ruleFilterAll = true;
+  ruleFilterKeys = {};
+  rulePopOpen = true;
+  renderPanel();
+}
+function clearRuleFilter() {
+  ruleFilterAll = false;
+  ruleFilterKeys = {};
+  rulePopOpen = true;
+  renderPanel();
+}
+function toggleRulePop() {
+  rulePopOpen = !rulePopOpen;
+  renderPanel();
+}
+function initRuleFilter() {
+  const pop = document.getElementById('rule-pop');
+  if (pop) pop.style.display = rulePopOpen ? 'block' : 'none';
+}
+function onRuleFilterClick(event) {
+  const target = event.target;
+  if (!target || typeof target.closest !== 'function') return;
+  if (target.closest('#rule-filter-trigger')) { toggleRulePop(); return; }
+  if (target.closest('#rule-pop')) return;
+  if (!rulePopOpen) return;
+  if (target.isConnected === false) return;
+  rulePopOpen = false;
+  const pop = document.getElementById('rule-pop');
+  if (pop) pop.style.display = 'none';
+}
+if (typeof document.addEventListener === 'function') {
+  document.addEventListener('click', onRuleFilterClick);
+}
+/* RULE-FILTER-END */
 function renderAll() {
-  const recs = (DATA.records || []).filter(function (r) { return matches(r) && inRange(r); }).slice().sort(function (a, b) {
+  const recs = (DATA.records || []).filter(function (r) { return matches(r) && inRange(r) && ruleVisible(r); }).slice().sort(function (a, b) {
     return a.date !== b.date ? a.date.localeCompare(b.date) : a.start.localeCompare(b.start);
   });
   const totals = dayTotals(recs);
@@ -3973,8 +4176,12 @@ function renderAll() {
   });
   // 行 = 课时行 + 「只有住宿、没有课」的天（住宿费按天也要露出来）
   const rows = recs.map(function (record) { return { record: record, date: record.date }; });
+  // 判断「这天有没有课」要用没被规则筛掉的全部课时，避免整天的课被筛掉后冒出住宿空行
   const lessonDays = {};
-  recs.forEach(function (record) { lessonDays[record.date] = true; });
+  (DATA.records || []).forEach(function (record) {
+    if (!matches(record) || !inRange(record)) return;
+    lessonDays[record.date] = true;
+  });
   const extraDays = [];
   const searching = typeof query !== 'undefined' && query !== '';
   Object.keys(lodging).sort().forEach(function (day) {
@@ -4021,7 +4228,9 @@ function renderAll() {
 
   let html = rangeBar(recs, totals, { travel: travelTotal, lodging: lodgingTotal });
   html += columnBarHtml();
-  if (!rows.length) return html + '<div class="empty">这段时间没有课时记录</div>';
+  if (!rows.length) {
+    return html + '<div class="empty">' + (ruleFilterActive() ? '勾选的规则下没有课时' : '这段时间没有课时记录') + '</div>';
+  }
 
   const showTravel = colOn('travel');
   const showLodging = colOn('lodging');
@@ -4705,6 +4914,7 @@ function renderPanel() {
   if (view === 'all') {
     panel.innerHTML = renderAll();
     initRangeWidget();
+    initRuleFilter();
     return;
   }
   const dates = visibleDates();
@@ -4767,36 +4977,126 @@ function unmatchedHtml() {
   });
   return html + '</ul></div>';
 }
-function renderRules() {
-  const panel = document.getElementById('panel');
-  if (!draft) draft = clone(PRICING);
-  const disabled = '';
-  let html = '<div class="rules-head"><h2>年级单价</h2><div class="hint">这里按年级段设每小时课时费；「课时费规则」（大班/小班、第几人起加价）在老师主页统一管理，按课/按天选用。</div></div>';
-  if (location.protocol === 'file:') {
-    html += '<div class="banner">规则可以直接改；保存需要本地服务在运行（双击 <b>启动课时表.cmd</b>，或让助手帮你启动）。服务没开时，也可以把改好的规则发到对话里让我保存。</div>';
+/* RULE-STATS-BEGIN */
+// 规则管理：默认规则 + 各规则课时占比（环形图）+ 折叠的兜底单价
+const DONUT_COLORS = ['#2f5597', '#c2410c', '#15803d', '#7c3aed', '#be185d', '#0f766e', '#b45309', '#0369a1'];
+function percentText(share) {
+  const value = Math.round((Number(share) || 0) * 1000) / 10;
+  return (value % 1 === 0 ? String(Math.round(value)) : value.toFixed(1)) + '%';
+}
+function donutHtml(buckets) {
+  const list = buckets || [];
+  const totalMinutes = list.reduce(function (sum, b) { return sum + Number(b.minutes || 0); }, 0);
+  if (!list.length || totalMinutes <= 0) {
+    return '<div class="pie-empty">还没有课时，记一节就有图了</div>';
   }
+  const size = 168;
+  const r = 62;
+  const cx = size / 2;
+  const cy = size / 2;
+  const circumference = 2 * Math.PI * r;
+  let offset = 0;
+  let rings = '';
+  list.forEach(function (bucket, index) {
+    const length = Math.max(0, Number(bucket.share) || 0) * circumference;
+    const color = DONUT_COLORS[index % DONUT_COLORS.length];
+    rings += '<circle cx="' + cx + '" cy="' + cy + '" r="' + r + '" fill="none" stroke="' + color +
+      '" stroke-width="22" stroke-dasharray="' + length.toFixed(2) + ' ' + (circumference - length).toFixed(2) +
+      '" stroke-dashoffset="' + (-offset).toFixed(2) + '"></circle>';
+    offset += length;
+  });
+  return '<svg class="donut" viewBox="0 0 ' + size + ' ' + size + '" role="img" aria-label="各规则课时占比">' +
+    '<g transform="rotate(-90 ' + cx + ' ' + cy + ')">' + rings + '</g>' +
+    '<text x="' + cx + '" y="' + (cy - 2) + '" text-anchor="middle" class="donut-total">' + esc(hours(totalMinutes)) + '</text>' +
+    '<text x="' + cx + '" y="' + (cy + 16) + '" text-anchor="middle" class="donut-unit">小时</text>' +
+  '</svg>';
+}
+function ruleLegendHtml(buckets) {
+  const list = buckets || [];
+  if (!list.length) return '';
+  let html = '<div class="pie-legend">';
+  list.forEach(function (bucket, index) {
+    const color = DONUT_COLORS[index % DONUT_COLORS.length];
+    html += '<div class="pie-row"><span class="pie-dot" style="background:' + color + '"></span>' +
+      '<span class="pie-name">' + esc(bucket.label) + '</span>' +
+      '<span class="pie-meta">' + Number(bucket.sessions) + ' 节 · ' + esc(hours(bucket.minutes || 0)) +
+        ' 小时 · ' + percentText(bucket.share) + '</span></div>';
+  });
+  return html + '</div>';
+}
+function defaultRuleOptionsHtml() {
+  const current = String((PRICING && PRICING.default_rule) || '');
+  const missing = !!current && !ruleById(current);
+  let html = '<option value=""' + (!current ? ' selected' : '') + '>按年级段（不设默认）</option>';
+  if (missing) html += '<option value="" selected>规则已删除（按年级段）</option>';
+  RULES.forEach(function (rule) {
+    const id = String(rule.id);
+    html += '<option value="' + esc(id) + '"' + (id === current ? ' selected' : '') + '>' +
+      esc(ruleShortText(rule)) + '</option>';
+  });
+  return html;
+}
+/* RULE-STATS-END */
+/* RULES-VIEW-BEGIN */
+function tierEditorHtml() {
+  let html = '';
   (draft.tiers || []).forEach(function (t, i) {
     html += '<div class="tier-card"><div class="tier-title">' + esc(t.name) + '</div>' +
-      '<label>适用年级<input data-i="' + i + '" data-f="grades" value="' + esc((t.grades || []).join('，')) + '"' + disabled + '></label>' +
+      '<label>适用年级<input data-i="' + i + '" data-f="grades" value="' + esc((t.grades || []).join('，')) + '"></label>' +
       ((t.grades || []).length ? '' : '<div class="hint error">该段没有适用年级，不会被使用</div>') +
-      '<label>每小时课时费（元）<input type="number" min="0" step="1" data-i="' + i + '" data-f="hourly" value="' + esc(t.hourly) + '"' + disabled + '></label>' +
-      '<label>从第 <input type="number" min="1" step="1" class="mini" data-i="' + i + '" data-f="start_from" value="' + esc(t.group.start_from) + '"' + disabled + '> 个学生起，每多 1 人加 <input type="number" min="0" step="1" class="mini" data-i="' + i + '" data-f="extra" value="' + esc(t.group.extra_per_student) + '"' + disabled + '> 元</label>' +
+      '<label>每小时课时费（元）<input type="number" min="0" step="1" data-i="' + i + '" data-f="hourly" value="' + esc(t.hourly) + '"></label>' +
+      '<label>从第 <input type="number" min="1" step="1" class="mini" data-i="' + i + '" data-f="start_from" value="' + esc(t.group.start_from) + '"> 个学生起，每多 1 人加 <input type="number" min="0" step="1" class="mini" data-i="' + i + '" data-f="extra" value="' + esc(t.group.extra_per_student) + '"> 元</label>' +
       '<div class="hint" id="ex-' + i + '">示例：2 人 2 小时 → ' + examplePrice(i, 2, 120) + '；3 人 → ' + examplePrice(i, 3, 120) + '</div></div>';
   });
-  html += unmatchedHtml();
-  html += '<div class="rules-actions"><button class="btn primary" id="save-rules" onclick="saveRules()"' + disabled + '>保存规则</button>' +
-    '<button class="btn" id="reset-rules" onclick="resetRules()"' + disabled + '>恢复默认</button>' +
-    '<button class="btn" id="cancel-rules" onclick="cancelRules()"' + disabled + '>取消</button>' +
+  html += '<div class="rules-actions"><button class="btn primary" id="save-rules" onclick="saveRules()">保存单价</button>' +
+    '<button class="btn" id="reset-rules" onclick="resetRules()">恢复默认</button>' +
+    '<button class="btn" id="cancel-rules" onclick="cancelRules()">取消</button>' +
     '<span id="rule-msg" class="hint"></span></div>';
-  panel.innerHTML = html;
-  panel.querySelectorAll('input[data-f]').forEach(function (input) {
-    input.addEventListener('input', function () {
-      updateDraft(input.dataset.i, input.dataset.f, input.value);
-    });
-  });
+  return html;
 }
-function saveRules() {
-  const tiers = (draft.tiers || []).map(function (t) {
+function ruleAdminHtml() {
+  if (!draft) draft = clone(PRICING);
+  const defaultRule = ruleById(PRICING.default_rule);
+  const buckets = ruleBuckets(DATA.records || []);
+  let html = '<div class="rules-head"><h2>规则管理</h2><div class="hint">这节课按哪条规则算钱；新记的课时默认用下面选的这条。</div></div>';
+  if (location.protocol === 'file:') {
+    html += '<div class="banner">规则可以直接改；保存需要本地服务在运行（双击 <b>启动课时表.cmd</b>，或让助手帮你启动）。</div>';
+  }
+  html += '<div class="rm-card">' +
+    '<div class="rm-head"><b>默认课时费规则</b><span class="hint">' +
+      (RULES.length ? '新记的课时自动用它；已经记过的课不受影响' : '还没有可用规则——先去老师主页的「课时费规则」新建一条') +
+    '</span></div>' +
+    '<div class="rm-actions"><select class="rm-select" id="default-rule-select">' + defaultRuleOptionsHtml() + '</select>' +
+    '<button class="btn primary" onclick="saveDefaultRule()">保存默认规则</button>' +
+    '<span class="hint" id="default-rule-msg"></span></div>' +
+    (defaultRule ? '<div class="hint rm-now">现在默认：' + esc(ruleShortText(defaultRule)) + '</div>' : '') +
+    '</div>';
+  html += '<div class="rm-card">' +
+    '<div class="rm-head"><b>各规则课时占比</b><span class="hint">按累计小时算；「全部记录」里可以按规则筛选</span></div>' +
+    '<div class="pie-wrap">' + donutHtml(buckets) + ruleLegendHtml(buckets) + '</div>' +
+    '</div>';
+  html += '<details class="tier-fold"><summary>年级段兜底单价（没有规则、或规则没填这一段时用）</summary>' +
+    tierEditorHtml() + '</details>';
+  html += unmatchedHtml();
+  return html;
+}
+function renderRules() {
+  const panel = document.getElementById('panel');
+  if (!panel) return;
+  panel.innerHTML = ruleAdminHtml();
+  if (typeof panel.querySelectorAll === 'function') {
+    panel.querySelectorAll('input[data-f]').forEach(function (input) {
+      input.addEventListener('input', function () {
+        updateDraft(input.dataset.i, input.dataset.f, input.value);
+      });
+    });
+  }
+}
+function defaultRuleState() {
+  return String((PRICING && PRICING.default_rule) || '');
+}
+function tierPayload(tiers) {
+  return (tiers || []).map(function (t) {
     return {
       id: t.id,
       name: t.name,
@@ -4808,12 +5108,47 @@ function saveRules() {
       }
     };
   });
+}
+function saveDefaultRule() {
+  const box = document.getElementById('default-rule-select');
+  const msg = document.getElementById('default-rule-msg');
+  if (!box) return null;
+  const value = String(box.value || '');
+  if (msg) { msg.textContent = '保存中…'; msg.className = 'hint'; }
+  return fetch(API_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ tiers: tierPayload(PRICING.tiers), default_rule: value })
+  }).then(function (response) {
+    return response.json().then(function (body) { return { status: response.status, body: body }; });
+  }).then(function (result) {
+    if (result.body && result.body.ok) {
+      PRICING.default_rule = value;
+      renderRateLine();
+      renderRules();
+      showToast(value ? '默认规则已保存' : '已取消默认规则');
+      return result.body;
+    }
+    if (msg) {
+      msg.textContent = (result.body && result.body.error) || '保存失败';
+      msg.className = 'hint error';
+    }
+    return null;
+  }).catch(function () {
+    if (msg) {
+      msg.textContent = '保存失败：本地服务没启动。双击 启动课时表.cmd 后重试。';
+      msg.className = 'hint error';
+    }
+    return null;
+  });
+}
+function saveRules() {
   const msg = document.getElementById('rule-msg');
   if (msg) { msg.textContent = '保存中…'; msg.className = 'hint'; }
   fetch(API_URL, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ tiers: tiers })
+    body: JSON.stringify({ tiers: tierPayload(draft.tiers), default_rule: defaultRuleState() })
   }).then(function (response) {
     return response.json().then(function (body) { return { status: response.status, body: body }; });
   }).then(function (result) {
@@ -4824,7 +5159,7 @@ function saveRules() {
     }
   }).catch(function () {
     if (msg) {
-      msg.textContent = '保存失败：本地服务未启动。双击 启动课时表.cmd 后重试，或把规则发到对话里让我保存。';
+      msg.textContent = '保存失败：本地服务未启动。双击 启动课时表.cmd 后重试。';
       msg.className = 'hint error';
     }
   });
@@ -4839,6 +5174,7 @@ function cancelRules() {
   draft = clone(PRICING);
   renderRules();
 }
+/* RULES-VIEW-END */
 function render() { renderRateLine(); renderStats(); renderNav(); renderPanel(); syncMasterLink(); }
 /* VIEW-STATE-BEGIN */
 const VIEW_IDS = ['day', 'all', 'expense', 'rules'];
@@ -6062,6 +6398,9 @@ def check_pricing(db: dict, pricing: dict) -> list[str]:
     if pricing.get("rules_error"):
         issues.append(str(pricing["rules_error"]))
     rules = {str(rule.get("id")): rule for rule in (pricing.get("rules") or [])}
+    default_rule = str(pricing.get("default_rule") or "").strip()
+    if default_rule and default_rule not in rules:
+        issues.append(f"默认课时费规则不存在（{default_rule}），新记的课会按年级段单价算")
     for rec in db.get("records", []):
         grade = str(rec.get("grade", "")).strip()
         rid = rec.get("id", "")
@@ -6700,7 +7039,9 @@ class _LessonHandler(BaseHTTPRequestHandler):
                     },
                 )
                 return
-            records, warnings = add_lessons_from_text(db, text, force=bool(payload.get("force")))
+            records, warnings = add_lessons_from_text(
+                db, text, force=bool(payload.get("force")), rule=default_rule_of(pricing)
+            )
             save_db(db, self.data_dir)
             days = sorted({date.fromisoformat(record["date"]) for record in records})
             exports = refresh_exports(db, days, self.export_dir, self.gallery_file, pricing)
@@ -7150,6 +7491,11 @@ class _LessonHandler(BaseHTTPRequestHandler):
             return
         try:
             pricing = normalize_pricing(payload)
+            # 默认规则必须是规则库里真实存在的（规则被删了就先别存）
+            if pricing["default_rule"]:
+                known = load_pricing_rules(self._root_dir()).get("rules") or []
+                if not any(str(item.get("id")) == pricing["default_rule"] for item in known):
+                    raise ValidationError("默认课时费规则不存在（可能刚被删了），刷新页面再选一次")
             save_pricing(pricing, self.data_dir)
             db = load_db(self.data_dir)
             exports = refresh_exports(
@@ -7167,6 +7513,7 @@ class _LessonHandler(BaseHTTPRequestHandler):
             {
                 "ok": True,
                 "updated_at": pricing["updated_at"],
+                "default_rule": pricing["default_rule"],
                 "warnings": exports.get("warnings", []),
             },
         )
@@ -7345,7 +7692,10 @@ def run_tool(
     if name == "add_lesson_text":
         db = load_db(data_dir)
         records, warnings = add_lessons_from_text(
-            db, str(args.get("text") or ""), force=bool(args.get("force"))
+            db,
+            str(args.get("text") or ""),
+            force=bool(args.get("force")),
+            rule=default_rule_of(pricing),
         )
         save_db(db, data_dir)
         days = sorted({date.fromisoformat(str(rec["date"])) for rec in records})
@@ -7420,7 +7770,9 @@ def run_tool(
             if not isinstance(value, dict) or key not in merged:
                 raise ValidationError(f"未知学段：{key}")
             merged[key] = {**merged[key], **value}
-        new_pricing = normalize_pricing({"tiers": merged})
+        new_pricing = normalize_pricing(
+            {"tiers": merged, "default_rule": pricing.get("default_rule")}
+        )
         save_pricing(new_pricing, data_dir)
         return {"ok": True, "pricing": new_pricing, "summary": pricing_summary(new_pricing)}
 
@@ -7635,6 +7987,7 @@ def cmd_add(args) -> int:
         note=args.note,
         force=args.force,
         time_range=args.time_range,
+        rule=default_rule_of(pricing),
     )
     save_db(db, data_dir)
     exports: dict = {}
@@ -7693,7 +8046,7 @@ def cmd_say(args) -> int:
                 print(f"  ! {warning}")
         return 0
 
-    records, warnings = add_lessons_from_text(db, text, force=args.force)
+    records, warnings = add_lessons_from_text(db, text, force=args.force, rule=default_rule_of(pricing))
     save_db(db, data_dir)
     days = sorted({date.fromisoformat(record["date"]) for record in records})
     exports: dict = {}

@@ -377,12 +377,62 @@ def run() -> bool:
         check("按段单价 + 固定不加人头费", graded_fixed_price["total"] == 300.0 and graded_fixed_price["extra"] == 0.0,
               str(graded_fixed_price))
         rule_pricing["rules"] = rule_data["rules"]
-        rule_pricing["rules"] = rule_data["rules"]
         missing_price = lesson.compute_price({**three, "rule": "r-gone"}, rule_pricing)
         check("规则删了回退年级段", missing_price["total"] == 200.0 and missing_price["rule_missing"] is True,
               str(missing_price))
         check("体检提示悬空规则", any("规则不存在" in i for i in lesson.check_pricing(
             {"records": [{**three, "rule": "r-gone"}]}, rule_pricing)))
+
+        print("[8.2] 老师的默认课时费规则（新课时自动带上）")
+        default_root = tmp / "default-root"
+        default_data = default_root / "data"
+        default_data.mkdir(parents=True, exist_ok=True)
+        lesson.save_pricing_rules(rule_data, default_root)
+        default_pricing = lesson.normalize_pricing({
+            "tiers": [{"id": "junior", "grades": ["初二"], "hourly": 100}],
+            "default_rule": amount_rule["id"],
+        })
+        check("默认规则写进 pricing", default_pricing["default_rule"] == amount_rule["id"],
+              str(default_pricing.get("default_rule")))
+        lesson.save_pricing(default_pricing, default_data)
+        default_raw = json.loads((default_data / "pricing.json").read_text(encoding="utf-8"))
+        check("pricing.json 存了默认规则", default_raw.get("default_rule") == amount_rule["id"]
+              and "rules" not in default_raw, str(list(default_raw)))
+        loaded_default = lesson.load_pricing(default_data, default_root)
+        check("读回来还认得默认规则", loaded_default["default_rule"] == amount_rule["id"])
+        check("default_rule_of 拿到 id", lesson.default_rule_of(loaded_default) == amount_rule["id"])
+        check("默认规则被删就当没设",
+              lesson.default_rule_of({**loaded_default, "default_rule": "r-gone"}) == "")
+        check("空 pricing 没有默认规则", lesson.empty_pricing()["default_rule"] == "")
+        check("默认规则 id 太长报错", raises(lambda: lesson.normalize_pricing(
+            {"tiers": [], "default_rule": "x" * 41}), lesson.ValidationError))
+        check("摘要里有默认规则", "默认规则" in lesson.pricing_summary(loaded_default),
+              lesson.pricing_summary(loaded_default))
+
+        default_db = lesson.empty_db()
+        default_record, _ = lesson.add_record(
+            default_db, "2026-11-27", start="10:00", end="11:00", subject="数学",
+            students="甲", grade="初二", rule=lesson.default_rule_of(loaded_default),
+        )
+        check("新课时自动带默认规则", default_record.get("rule") == amount_rule["id"],
+              str(default_record.get("rule")))
+        check("默认规则算出来的价", lesson.compute_price(default_record, loaded_default)["total"] == 300.0,
+              str(lesson.compute_price(default_record, loaded_default)))
+        default_text_db = lesson.empty_db()
+        default_text_records, _ = lesson.add_lessons_from_text(
+            default_text_db, "11月27号下午2点到3点 数学 张三 初二",
+            rule=lesson.default_rule_of(loaded_default),
+        )
+        check("一句话记课时也带默认规则", default_text_records[0].get("rule") == amount_rule["id"],
+              str(default_text_records[0].get("rule")))
+        plain_db = lesson.empty_db()
+        plain_record, _ = lesson.add_record(
+            plain_db, "2026-11-27", start="10:00", end="11:00", subject="数学",
+            students="甲", grade="初二",
+        )
+        check("没设置默认规则就不写 rule", "rule" not in plain_record, str(plain_record))
+        check("体检提示悬空默认规则", any("默认课时费规则不存在" in i for i in lesson.check_pricing(
+            {"records": []}, {**loaded_default, "default_rule": "r-gone"})))
 
         usage_root = tmp / "usage-root"
         usage_data = usage_root / "data"
@@ -1004,6 +1054,35 @@ def run() -> bool:
             status, body = http_post("/api/lessons", {"action": "set_rule", "id": record_id,
                                                       "rule": "nope"}, {"X-ReLesson-Token": "t0k"})
             check("课时接口：未知规则报错", status == 400, body[:120])
+
+            # 默认课时费规则：接口设好以后，新记的课自动带上
+            status, body = http_post("/api/pricing", {
+                "tiers": [{"id": "junior", "grades": ["初二"], "hourly": 100}],
+                "default_rule": graded_id,
+            }, {"X-ReLesson-Token": "t0k"})
+            pricing_body = json.loads(body)
+            check("价格接口：设置默认规则", status == 200 and pricing_body["ok"]
+                  and pricing_body["default_rule"] == graded_id, body[:200])
+            status, body = http_post("/api/pricing", {
+                "tiers": [{"id": "junior", "grades": ["初二"], "hourly": 100}],
+                "default_rule": "r-not-exist",
+            }, {"X-ReLesson-Token": "t0k"})
+            check("价格接口：默认规则不存在报错", status == 400 and not json.loads(body)["ok"], body[:160])
+            check("价格接口：报错时不动原文件",
+                  json.loads((tool_dir / "data" / "pricing.json").read_text(encoding="utf-8")
+                             ).get("default_rule") == graded_id)
+            status, body = http_post("/api/lessons", {"action": "say",
+                                                      "text": "11月28号上午9点到10点 英语 李四 初二"},
+                                     {"X-ReLesson-Token": "t0k"})
+            said = json.loads(body)
+            check("一句话记课时带默认规则",
+                  status == 200 and said["records"][0].get("rule") == graded_id, body[:200])
+            status, body = http_post("/api/tool", {"name": "add_lesson_text", "arguments": {
+                "text": "11月29号上午9点到10点 英语 王五 初二"}}, {"X-ReLesson-Token": "t0k"})
+            tool_added = json.loads(body)
+            check("工具记课时带默认规则", status == 200 and tool_added["records"][0].get("rule") == graded_id,
+                  body[:200])
+
             status, body = http_post("/api/pricing-rules", {"action": "delete", "id": rule_id},
                                      {"X-ReLesson-Token": "t0k"})
             status, body = http_post("/api/pricing-rules", {"action": "delete", "id": graded_id},

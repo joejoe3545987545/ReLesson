@@ -206,6 +206,66 @@ const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
   check('没有报销时合计只有课时费', html.indexOf('全部合计') < 0);
 }
 
+// 7. 规则筛选：默认全选、取消勾选后只显示勾选的规则
+{
+  const records = [
+    { id: 'L-R1', date: '2026-11-13', start: '10:00', end: '12:00', subject: '数学', students: ['张三'], grade: '初二', note: '', rule: 'rbig' },
+    { id: 'L-R2', date: '2026-11-14', start: '09:00', end: '11:00', subject: '物理', students: ['王五'], grade: '高一', note: '', rule: 'rsmall' },
+    { id: 'L-R3', date: '2026-11-20', start: '19:00', end: '20:00', subject: '英语', students: ['张三'], grade: '初二', note: '' },
+    { id: 'L-R4', date: '2026-11-21', start: '09:00', end: '10:00', subject: '化学', students: ['赵六'], grade: '高一', note: '', rule: 'r-gone' }
+  ];
+  const { sandbox } = loadBlock({ records, expenses: [] });
+  check('规则筛选默认全选', sandbox.ruleFilterLabel() === '规则：全部' && sandbox.ruleVisible(records[0]) === true,
+    sandbox.ruleFilterLabel());
+  const all = sandbox.renderAll();
+  check('默认时四节课都在', ['L-R1', 'L-R2', 'L-R3', 'L-R4'].every((id) => all.indexOf(id) >= 0));
+
+  // 从「全部」里直接取消一条：只藏这条规则的课，别的不受影响
+  sandbox.toggleRuleFilter('rbig', false);
+  const withoutBig = sandbox.renderAll();
+  check('取消一条只藏它的课', withoutBig.indexOf('L-R1') < 0 && withoutBig.indexOf('L-R2') >= 0
+    && withoutBig.indexOf('L-R3') >= 0 && withoutBig.indexOf('L-R4') >= 0);
+  check('取消一条后文案是 3 条', sandbox.ruleFilterLabel() === '规则：3 条', sandbox.ruleFilterLabel());
+
+  sandbox.clearRuleFilter();
+  check('清空后文案', sandbox.ruleFilterLabel() === '规则：未选', sandbox.ruleFilterLabel());
+  const none = sandbox.renderAll();
+  check('清空后没有课', ['L-R1', 'L-R2', 'L-R3', 'L-R4'].every((id) => none.indexOf(id) < 0));
+  check('清空后空态文案', none.indexOf('勾选的规则下没有课时') >= 0);
+
+  sandbox.toggleRuleFilter('rbig', true);
+  check('只勾大班时文案', sandbox.ruleFilterLabel() === '规则：1 条', sandbox.ruleFilterLabel());
+  const onlyBig = sandbox.renderAll();
+  check('只勾大班只剩那节', onlyBig.indexOf('L-R1') >= 0
+    && ['L-R2', 'L-R3', 'L-R4'].every((id) => onlyBig.indexOf(id) < 0));
+
+  sandbox.toggleRuleFilter('', true);
+  const bigAndPlain = sandbox.renderAll();
+  check('再勾「按年级段」多出没规则的课', bigAndPlain.indexOf('L-R1') >= 0 && bigAndPlain.indexOf('L-R3') >= 0
+    && bigAndPlain.indexOf('L-R2') < 0);
+
+  sandbox.selectAllRules();
+  check('全选恢复全部', sandbox.renderAll().indexOf('L-R2') >= 0);
+  check('规则键包含已删规则', sandbox.ruleFilterKeysOf().indexOf('__gone__') >= 0,
+    JSON.stringify(sandbox.ruleFilterKeysOf()));
+}
+
+// 8. 规则筛选时，整天课被筛掉也不冒住宿空行
+{
+  const records = [
+    { id: 'L-S1', date: '2026-11-13', start: '10:00', end: '12:00', subject: '数学', students: ['张三'], grade: '初二', note: '', rule: 'rbig' }
+  ];
+  const expenses = [
+    { id: 'E1', kind: 'lodging', date: '2026-11-13', amount: 80 },
+    { id: 'E2', kind: 'lodging', date: '2026-11-15', amount: 60 }
+  ];
+  const { sandbox } = loadBlock({ records, expenses });
+  sandbox.clearRuleFilter();
+  const html = sandbox.renderAll();
+  check('被筛掉的那天不出现住宿空行', html.indexOf('2026-11-13') < 0, html.slice(0, 400));
+  check('没课但有住宿的天仍然保留', html.indexOf('2026-11-15') >= 0, html.slice(0, 400));
+}
+
 console.log('');
 console.log(passed + ' passed, ' + failures.length + ' failed');
 if (failures.length) {

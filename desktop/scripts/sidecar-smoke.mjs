@@ -181,11 +181,39 @@ try {
     gradedDayBody.ok && gradedPrice.hourly === 150 && gradedPrice.total === 150,
     JSON.stringify(gradedPrice).slice(0, 240),
   );
+
+  // 老师的默认规则：设好以后新记的课自动带上
+  const defaultRuleRes = await fetch(`${handle.baseUrl}/api/pricing`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      tiers: [{ id: "junior", grades: ["初二"], hourly: 100 }],
+      default_rule: gradedRule.id,
+    }),
+  });
+  const defaultRuleBody = await defaultRuleRes.json();
+  check(
+    "设置默认课时费规则",
+    defaultRuleRes.ok && defaultRuleBody.ok && defaultRuleBody.default_rule === gradedRule.id,
+    JSON.stringify(defaultRuleBody).slice(0, 200),
+  );
+  const defaultSayRes = await fetch(`${handle.baseUrl}/api/lessons`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ action: "say", text: "11月28号上午9点到10点 英语 李四 初二" }),
+  });
+  const defaultSayBody = await defaultSayRes.json();
+  check(
+    "新课时自动带默认规则",
+    defaultSayRes.ok && (defaultSayBody.records || [])[0]?.rule === gradedRule.id,
+    JSON.stringify(defaultSayBody).slice(0, 240),
+  );
+
   const lessonsFile = path.join(tmp, "data", "lessons.json");
   check("数据已落盘", existsSync(lessonsFile));
   if (existsSync(lessonsFile)) {
     const payload = JSON.parse(readFileSync(lessonsFile, "utf8"));
-    check("记录条数", (payload.records || []).length === 2, String((payload.records || []).length));
+    check("记录条数", (payload.records || []).length === 3, String((payload.records || []).length));
     check(
       "规则写在记录里",
       (payload.records || []).some((rec) => rec.rule === gradedRule.id),
