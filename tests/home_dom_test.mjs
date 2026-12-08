@@ -69,7 +69,8 @@ function loadHome(data) {
     'rules-error': { textContent: '', style: {} },
     'new-rule-name': { value: '', addEventListener() {} },
     'new-rule-fixed': { checked: false, addEventListener() {} },
-    'new-rule-type': { value: 'small', addEventListener() {} },
+    'new-rule-type': segStub('small'),
+    'new-rule-type-hint': { textContent: '' },
     'new-rule-amount': { value: '', addEventListener() {} },
     'new-rule-from': { value: '2', disabled: false },
     'new-rule-extra': { value: '0', disabled: false },
@@ -102,6 +103,17 @@ function loadHome(data) {
 }
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+// 班型用的是分段按钮（不是原生 select）：给测试一个最小可用的替身
+function segStub(value = 'small') {
+  const el = {
+    _value: value,
+    getAttribute() { return el._value; },
+    setAttribute(_name, next) { el._value = next; },
+    querySelectorAll() { return []; },
+  };
+  return el;
+}
 
 const fixture = {
   teachers: [
@@ -244,7 +256,14 @@ try {
       elements['rule-list'].innerHTML.slice(0, 400));
     check('金额规则显示金额', elements['rule-list'].innerHTML.indexOf('value="300"') >= 0,
       elements['rule-list'].innerHTML.slice(0, 600));
-    check('固定/大班/金额的规则加价项禁用',
+    check('班型用分段按钮而不是下拉', elements['rule-list'].innerHTML.indexOf('class="seg" id="rule-type-rbig"') >= 0
+      && elements['rule-list'].innerHTML.indexOf('<select id="rule-type-rbig"') < 0,
+      elements['rule-list'].innerHTML.slice(0, 600));
+    check('大班课的分段按钮是选中态',
+      elements['rule-list'].innerHTML.indexOf('data-value="big" onclick="setRuleType(\'rbig\', \'big\')"') >= 0
+      || elements['rule-list'].innerHTML.indexOf('class="seg-btn active" data-value="big"') >= 0,
+      elements['rule-list'].innerHTML.slice(0, 700));
+    check('固定/大班的规则加价项禁用',
       elements['rule-list'].innerHTML.indexOf('id="rule-from-rbig" value="2" disabled') >= 0,
       elements['rule-list'].innerHTML.slice(0, 900));
     check('小班规则加价项可编辑',
@@ -256,29 +275,29 @@ try {
     // 新建：勾固定 → 加价项禁用；取消 → 恢复
     elements['new-rule-name'].value = '面试大班';
     elements['new-rule-fixed'].checked = true;
-    elements['new-rule-type'].value = 'big';
-    sandbox.syncRuleInputs('new');
+    sandbox.setRuleType('new', 'big');
     check('勾固定后新建表单的加价项禁用',
       elements['new-rule-from'].disabled === true && elements['new-rule-extra'].disabled === true);
     elements['new-rule-fixed'].checked = false;
-    elements['new-rule-type'].value = 'small';
-    sandbox.syncRuleInputs('new');
+    sandbox.setRuleType('new', 'small');
     check('取消固定且小班时恢复可编辑',
       elements['new-rule-from'].disabled === false && elements['new-rule-extra'].disabled === false);
-    elements['new-rule-type'].value = 'big';
-    sandbox.syncRuleInputs('new');
+    sandbox.setRuleType('new', 'big');
+    check('分段按钮切到大班并写回状态', elements['new-rule-type'].getAttribute() === 'big');
     check('只选大班课也禁用加价项',
       elements['new-rule-from'].disabled === true && elements['new-rule-extra'].disabled === true);
-    elements['new-rule-type'].value = 'small';
+    sandbox.setRuleType('new', 'small');
+    check('切回小班后加价项恢复',
+      elements['new-rule-from'].disabled === false && elements['new-rule-extra'].disabled === false);
     elements['new-rule-amount'].value = '260';
     sandbox.syncRuleInputs('new');
-    check('填了每节课金额也禁用加价项',
-      elements['new-rule-from'].disabled === true && elements['new-rule-extra'].disabled === true);
+    check('填了每小时金额不影响人头加价（小班）',
+      elements['new-rule-from'].disabled === false && elements['new-rule-extra'].disabled === false);
     elements['new-rule-amount'].value = '';
 
     // 新建：金额带进请求体
     calls.nextRules = [{ id: 'rnew', name: '面试大班', fixed: false, class_type: 'big', amount: 260, start_from: 2, extra_per_student: 0 }];
-    elements['new-rule-type'].value = 'big';
+    sandbox.setRuleType('new', 'big');
     elements['new-rule-amount'].value = '260';
     await sandbox.createRule();
     await tick();

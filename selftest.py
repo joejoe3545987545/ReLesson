@@ -335,17 +335,17 @@ def run() -> bool:
         open_big_price = lesson.compute_price({**three, "rule": open_big["id"]}, rule_pricing)
         check("大班课多人也不加钱", open_big_price["extra"] == 0.0 and open_big_price["total"] == 200.0,
               str(open_big_price))
-        # 规则写了每节课金额：不看时长、不看人数、不用年级
+        # 规则写的是「每小时金额」：替代年级段单价，时长照算，不用年级
         amount_price = lesson.compute_price({**three, "rule": amount_rule["id"]}, rule_pricing)
-        check("规则金额直接生效", amount_price["total"] == 300.0 and amount_price["extra"] == 0.0, str(amount_price))
+        check("规则金额是每小时单价", amount_price["total"] == 600.0 and amount_price["extra"] == 0.0, str(amount_price))
         amount_short = lesson.compute_price(
             {**three, "rule": amount_rule["id"], "start": "14:00", "end": "15:00"}, rule_pricing
         )
-        check("规则金额不看时长", amount_short["total"] == 300.0, str(amount_short))
+        check("规则金额按时长折算", amount_short["total"] == 300.0, str(amount_short))
         amount_no_grade = lesson.compute_price(
             {**three, "rule": amount_rule["id"], "grade": ""}, rule_pricing
         )
-        check("填了规则金额没年级也能算", amount_no_grade["total"] == 300.0 and not amount_no_grade["reason"],
+        check("填了规则金额没年级也能算", amount_no_grade["total"] == 600.0 and not amount_no_grade["reason"],
               str(amount_no_grade))
         rule_pricing["rules"] = rule_data["rules"]
         missing_price = lesson.compute_price({**three, "rule": "r-gone"}, rule_pricing)

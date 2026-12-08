@@ -21,7 +21,7 @@ const RULES = [
   { id: 'rbig', name: '大班笔试', fixed: true, class_type: 'big', amount: 0, start_from: 2, extra_per_student: 0 },
   { id: 'rsmall', name: '小班加价', fixed: false, class_type: 'small', amount: 0, start_from: 2, extra_per_student: 50 },
   { id: 'rbigopen', name: '大班不固定', fixed: false, class_type: 'big', amount: 0, start_from: 1, extra_per_student: 30 },
-  { id: 'ramount', name: '大班按节', fixed: false, class_type: 'big', amount: 300, start_from: 2, extra_per_student: 0 }
+  { id: 'ramount', name: '大班 150/时', fixed: false, class_type: 'big', amount: 150, start_from: 2, extra_per_student: 0 }
 ];
 const TIER = { id: 'junior', name: '初中', grades: ['初二'], hourly: 100, group: { start_from: 2, extra_per_student: 0 } };
 
@@ -105,13 +105,13 @@ const record = (over = {}) => Object.assign(
 {
   const { sandbox } = load();
   const fixedByAmount = sandbox.priceOf(record({ rule: 'ramount' }));
-  check('规则金额直接生效', fixedByAmount.total === 300 && fixedByAmount.extra === 0, JSON.stringify(fixedByAmount));
+  check('规则金额是每小时单价', fixedByAmount.total === 300 && fixedByAmount.extra === 0, JSON.stringify(fixedByAmount));
   const short = sandbox.priceOf(record({ rule: 'ramount', start: '14:00', end: '15:00' }));
-  check('规则金额不看时长', short.total === 300, JSON.stringify(short));
+  check('规则金额按时长折算', short.total === 150, JSON.stringify(short));
   const noGrade = sandbox.priceOf(record({ rule: 'ramount', grade: '' }));
   check('填了金额没年级也能算', noGrade.total === 300 && !noGrade.reason, JSON.stringify(noGrade));
   const manyPeople = sandbox.priceOf(record({ rule: 'ramount', students: ['甲', '乙', '丙'] }));
-  check('规则金额不按人头', manyPeople.total === 300 && manyPeople.extra === 0, JSON.stringify(manyPeople));
+  check('大班按金额也不按人头', manyPeople.total === 300 && manyPeople.extra === 0, JSON.stringify(manyPeople));
 }
 
 // 5. 规则被删除：回退年级段，并标记 ruleMissing

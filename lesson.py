@@ -913,7 +913,7 @@ def normalize_rule(item, rule_id: str | None = None, taken: set[str] | None = No
         "name": name,
         "fixed": _to_bool(item.get("fixed")),
         "class_type": class_type,
-        "amount": _to_number(item.get("amount", 0), f"「{name}」的每节课金额", 0),
+        "amount": _to_number(item.get("amount", 0), f"「{name}」的每小时金额", 0),
         "start_from": _to_int(item.get("start_from", 2), f"「{name}」的起始人数", 1),
         "extra_per_student": _to_number(
             item.get("extra_per_student", 0), f"「{name}」的每人加价", 0
@@ -1036,6 +1036,7 @@ def compute_price(record: dict, pricing: dict | None = None) -> dict:
         count = 1
     elif not count:
         count = 1
+    overridden_hourly = 0.0
     if rule is not None:
         result["rule"] = {
             "id": rule["id"],
@@ -1044,35 +1045,27 @@ def compute_price(record: dict, pricing: dict | None = None) -> dict:
             "class_type": rule["class_type"],
             "amount": float(rule.get("amount") or 0),
         }
-        # 规则直接写了「每节课多少钱」：不看时长、不看人数，也不要求填年级。
-        amount = float(rule.get("amount") or 0)
-        if amount > 0:
-            tier = find_tier(pricing, grade) if grade else None
-            result.update(
-                {
-                    "tier": tier["name"] if tier else "按规则金额",
-                    "hourly": tier["hourly"] if tier else 0.0,
-                    "base": round(amount, 2),
-                    "extra": 0.0,
-                    "extra_count": 0,
-                    "headcount": count,
-                    "total": round(amount, 2),
-                }
-            )
-            return result
+        overridden_hourly = float(rule.get("amount") or 0)
 
-    if not grade:
-        result["reason"] = "缺少年级"
-        return result
-    tier = find_tier(pricing, grade)
-    if tier is None:
-        result["reason"] = "年级未归类"
-        return result
-    result["tier"] = tier["name"]
-    result["hourly"] = tier["hourly"]
-    if tier["hourly"] <= 0:
-        result["reason"] = "未设置单价"
-        return result
+    # 规则里填的金额是「每小时多少钱」：替换年级段单价，时长照算。
+    tier = find_tier(pricing, grade) if grade else None
+    if overridden_hourly > 0:
+        hourly = overridden_hourly
+        result["tier"] = tier["name"] if tier else "规则单价"
+        result["hourly"] = hourly
+    else:
+        if not grade:
+            result["reason"] = "缺少年级"
+            return result
+        if tier is None:
+            result["reason"] = "年级未归类"
+            return result
+        result["tier"] = tier["name"]
+        result["hourly"] = tier["hourly"]
+        if tier["hourly"] <= 0:
+            result["reason"] = "未设置单价"
+            return result
+        hourly = tier["hourly"]
 
     # 大班课整班算 1 组，本来就不会「多一个人多钱」；固定规则同理。
     no_head_charge = rule is not None and (rule["fixed"] or rule["class_type"] == "big")
@@ -1085,7 +1078,7 @@ def compute_price(record: dict, pricing: dict | None = None) -> dict:
     else:
         start_from, per_extra = 1, 0.0
     extra_count = 0 if no_head_charge else max(0, count - start_from + 1)
-    base = (Decimal(str(tier["hourly"])) * Decimal(minutes) / Decimal(60)).quantize(
+    base = (Decimal(str(hourly)) * Decimal(minutes) / Decimal(60)).quantize(
         Decimal("0.01"), rounding=ROUND_HALF_UP
     )
     extra = (Decimal(str(per_extra)) * extra_count).quantize(
@@ -3212,14 +3205,14 @@ function ruleShortText(rule) {
   if (!rule) return '';
   const parts = [rule.name];
   const amount = Number(rule.amount) || 0;
-  if (amount > 0) parts.push('¥' + amount.toLocaleString('zh-CN'));
+  if (amount > 0) parts.push('¥' + amount.toLocaleString('zh-CN') + '/时');
   if (rule.class_type === 'big') parts.push('大班');
   if (rule.fixed) parts.push('固定');
   return parts.join(' · ');
 }
 function ruleHintText(rule) {
   if (!rule) return '';
-  if (Number(rule.amount) > 0) return '按每节课 ¥' + Number(rule.amount).toLocaleString('zh-CN') + ' 算';
+  if (Number(rule.amount) > 0) return '每小时 ¥' + Number(rule.amount).toLocaleString('zh-CN') + '（时长照算）';
   if (rule.fixed) return '固定课时费：单价 × 时长';
   if (rule.class_type === 'big') return '大班课：整班按 1 组算';
   return '第 ' + rule.start_from + ' 人起，每多 1 人加 ¥' + (Number(rule.extra_per_student) || 0);
@@ -3265,27 +3258,16 @@ function priceBreakdown(record, tier, rulesList) {
   let count = ((record && record.students) || []).length;
   if (rule && rule.class_type === 'big') count = 1;
   if (!count) count = 1;
-  // 规则里直接写了「每节课多少钱」：不看时长、不看人数
-  const amount = rule ? (Number(rule.amount) || 0) : 0;
-  if (amount > 0) {
-    return {
-      tier: tier ? tier.name : '按规则金额',
-      base: Math.round(amount * 100) / 100,
-      extra: 0,
-      extraCount: 0,
-      headcount: count,
-      total: Math.round(amount * 100) / 100,
-      rule: rule,
-      ruleMissing: false
-    };
-  }
-  if (!tier) {
-    return { tier: '', base: 0, extra: 0, extraCount: 0, headcount: count, total: null, rule: rule, ruleMissing: false };
+  // 规则里的金额是「每小时多少钱」：替换年级段单价，时长照算
+  const hourlyOverride = rule ? (Number(rule.amount) || 0) : 0;
+  const hourly = hourlyOverride > 0 ? hourlyOverride : (tier ? Number(tier.hourly) || 0 : 0);
+  if (!(hourly > 0)) {
+    return { tier: tier ? tier.name : '', base: 0, extra: 0, extraCount: 0, headcount: count, total: null, rule: rule, ruleMissing: false };
   }
   // 大班课整班算 1 组，本来就不会「多一个人多钱」；固定规则同理。
   const noHeadCharge = !!rule && (rule.fixed || rule.class_type === 'big');
-  let startFrom = Number(tier.group.start_from) || 1;
-  let perExtra = Number(tier.group.extra_per_student) || 0;
+  let startFrom = tier ? Number(tier.group.start_from) || 1 : 1;
+  let perExtra = tier ? Number(tier.group.extra_per_student) || 0 : 0;
   if (rule && !noHeadCharge) {
     startFrom = Number(rule.start_from) || 1;
     perExtra = Number(rule.extra_per_student) || 0;
@@ -3294,10 +3276,10 @@ function priceBreakdown(record, tier, rulesList) {
     perExtra = 0;
   }
   const extraCount = noHeadCharge ? 0 : Math.max(0, count - startFrom + 1);
-  const base = Math.round(Number(tier.hourly) * mins / 60 * 100) / 100;
+  const base = Math.round(hourly * mins / 60 * 100) / 100;
   const extra = Math.round(extraCount * perExtra * 100) / 100;
   return {
-    tier: tier.name,
+    tier: tier ? tier.name : '规则单价',
     base: base,
     extra: extra,
     extraCount: extraCount,
@@ -3309,11 +3291,11 @@ function priceBreakdown(record, tier, rulesList) {
 }
 function priceOf(r) {
   const rule = ruleById(r.rule);
-  // 规则写了固定金额：不用年级也不用时长
-  if (rule && Number(rule.amount) > 0) return priceBreakdown(r, null, RULES);
   const grade = String(r.grade || '').trim();
+  const tier = grade ? tierForGrade(grade) : null;
+  // 规则写了每小时金额：不用年级段单价（年级有就照常显示）
+  if (rule && Number(rule.amount) > 0) return priceBreakdown(r, tier, RULES);
   if (!grade) return { reason: '缺少年级', total: null };
-  const tier = tierForGrade(grade);
   if (!tier) return { reason: '年级未归类', total: null };
   if (!(Number(tier.hourly) > 0)) return { reason: '未设置单价', tier: tier.name, total: null };
   return priceBreakdown(r, tier, RULES);
@@ -4922,6 +4904,11 @@ HOME_TEMPLATE = r"""<!doctype html>
   .field .nums { display:flex; align-items:center; gap:6px; color:var(--muted); font-size:12.5px; flex-wrap:wrap; }
   .field .nums input { width:62px; padding:7px 8px; border:1px solid var(--line); border-radius:8px; font:inherit; color:var(--ink); text-align:center; }
   .field .nums input:disabled { background:#f1f3f7; color:#9aa3b2; cursor:not-allowed; }
+  .seg { display:inline-flex; gap:3px; padding:3px; background:#eef2f9; border-radius:10px; width:100%; }
+  .seg-btn { flex:1 1 0; border:0; background:transparent; color:var(--muted); font:inherit; font-size:13px; padding:7px 10px; border-radius:8px; cursor:pointer; white-space:nowrap; transition:background .15s ease, color .15s ease, box-shadow .15s ease; }
+  .seg-btn:hover { color:var(--accent); }
+  .seg-btn.active { background:#fff; color:var(--accent); font-weight:600; box-shadow:0 1px 3px rgba(15,23,42,.14); }
+  .field-hint { color:var(--muted); font-size:11.5px; line-height:1.5; }
   .check-field { display:flex; align-items:center; gap:8px; font-size:13px; padding:9px 0; cursor:pointer; }
   .rule-form-actions { display:flex; justify-content:flex-end; margin-top:14px; }
   .rule-form-actions .btn { min-width:110px; }
@@ -4962,7 +4949,7 @@ HOME_TEMPLATE = r"""<!doctype html>
     <div class="rules-head"><h2>课时费规则</h2><span class="chip" id="rules-count">0 条</span></div>
     <p class="rules-lead">
       规则决定「这节课按什么算钱」，所有老师共用；每小时单价仍在每位老师的「年级单价」页里按年级段设置。<br>
-      填了「每节课金额」就直接按它算（不管上多久、几个人）；没填就按 单价 × 时长，勾「固定」或选「大班课」都不按人头加价。
+      填了「每小时金额」就用它代替年级段单价（时长照算，不用再选年级段）；没填才按年级段单价 × 时长。勾「固定」或选「大班课」都不按人头加价。
     </p>
     <div class="rule-new">
       <h3>新建规则</h3>
@@ -4970,18 +4957,19 @@ HOME_TEMPLATE = r"""<!doctype html>
         <label class="field"><span>规则名</span>
           <input type="text" id="new-rule-name" placeholder="例如：大班笔试" maxlength="24" autocomplete="off">
         </label>
-        <label class="field"><span>每节课金额（元，可空）</span>
-          <input type="number" min="0" step="0.01" id="new-rule-amount" placeholder="留空 = 按单价×时长" oninput="syncRuleInputs('new')">
+        <label class="field"><span>每小时金额（元，可空）</span>
+          <input type="number" min="0" step="0.01" id="new-rule-amount" placeholder="留空 = 用年级段单价" oninput="syncRuleInputs('new')">
         </label>
-        <label class="field"><span>班型</span>
-          <select id="new-rule-type" onchange="syncRuleInputs('new')">
-            <option value="small">小班课（记学生名字）</option>
-            <option value="big">大班课（记授课内容）</option>
-          </select>
-        </label>
+        <div class="field"><span>班型</span>
+          <div class="seg" id="new-rule-type" data-value="small">
+            <button type="button" class="seg-btn active" data-value="small" onclick="setRuleType('new', 'small')">小班课</button>
+            <button type="button" class="seg-btn" data-value="big" onclick="setRuleType('new', 'big')">大班课</button>
+          </div>
+          <span class="field-hint" id="new-rule-type-hint">学生栏记学生名字</span>
+        </div>
         <label class="check-field"><input type="checkbox" id="new-rule-fixed" onchange="syncRuleInputs('new')"> 课时费固定</label>
         <div class="field" style="grid-column:span 2">
-          <span>人头加价（固定 / 大班课 / 填了金额时不用）</span>
+          <span>人头加价（勾了固定或选大班课时不用）</span>
           <span class="nums">从第 <input type="number" min="1" step="1" id="new-rule-from" value="2"> 人起，每多 1 人加
             <input type="number" min="0" step="1" id="new-rule-extra" value="0"> 元</span>
         </div>
@@ -5236,7 +5224,7 @@ function ruleTypeText(rule) {
 function ruleSummary(rule) {
   const parts = [String((rule && rule.name) || '')];
   const amount = Number(rule && rule.amount) || 0;
-  if (amount > 0) parts.push('¥' + amount.toLocaleString('zh-CN'));
+  if (amount > 0) parts.push('¥' + amount.toLocaleString('zh-CN') + '/时');
   if (rule && rule.class_type === 'big') parts.push('大班');
   if (rule && rule.fixed) parts.push('固定');
   return parts.join(' · ');
@@ -5244,15 +5232,45 @@ function ruleSummary(rule) {
 function ruleFieldId(scope, name) {
   return scope === 'new' ? 'new-rule-' + name : 'rule-' + name + '-' + scope;
 }
-// 固定 / 大班课 / 填了每节课金额 → 都不按人头加价，两个输入框灰掉
+function ruleTypeValue(scope) {
+  const box = document.getElementById(ruleFieldId(scope, 'type'));
+  if (!box || typeof box.getAttribute !== 'function') return 'small';
+  const value = box.getAttribute('data-value');
+  return value === 'big' ? 'big' : 'small';
+}
+function setRuleType(scope, value) {
+  const type = value === 'big' ? 'big' : 'small';
+  const box = document.getElementById(ruleFieldId(scope, 'type'));
+  if (box) {
+    if (typeof box.setAttribute === 'function') box.setAttribute('data-value', type);
+    if (typeof box.querySelectorAll === 'function') {
+      box.querySelectorAll('.seg-btn').forEach(function (btn) {
+        const active = btn.getAttribute('data-value') === type;
+        btn.className = 'seg-btn' + (active ? ' active' : '');
+      });
+    }
+  }
+  const hint = document.getElementById(ruleFieldId(scope, 'type-hint'));
+  if (hint) hint.textContent = type === 'big' ? '整班 1 组算，学生栏写笔试/面试这类内容' : '学生栏记学生名字，人多按人头加价';
+  syncRuleInputs(scope);
+}
+function ruleTypeSegHtml(scope, current) {
+  const big = current === 'big';
+  return '<div class="seg" id="' + ruleFieldId(scope, 'type') + '" data-value="' + (big ? 'big' : 'small') + '">' +
+    '<button type="button" class="seg-btn' + (big ? '' : ' active') + '" data-value="small" onclick="setRuleType(\'' +
+      scope + '\', \'small\')">小班课</button>' +
+    '<button type="button" class="seg-btn' + (big ? ' active' : '') + '" data-value="big" onclick="setRuleType(\'' +
+      scope + '\', \'big\')">大班课</button>' +
+  '</div>' +
+  '<span class="field-hint" id="' + ruleFieldId(scope, 'type-hint') + '">' +
+    (big ? '整班 1 组算，学生栏写笔试/面试这类内容' : '学生栏记学生名字，人多按人头加价') + '</span>';
+}
+// 固定 / 大班课 → 都不按人头加价，两个输入框灰掉
 function syncRuleInputs(scope) {
   const fixedEl = document.getElementById(ruleFieldId(scope, 'fixed'));
-  const typeEl = document.getElementById(ruleFieldId(scope, 'type'));
-  const amountEl = document.getElementById(ruleFieldId(scope, 'amount'));
   const fixed = !!(fixedEl && fixedEl.checked);
-  const big = !!(typeEl && typeEl.value === 'big');
-  const amount = Number((amountEl && amountEl.value) || 0) || 0;
-  const lock = fixed || big || amount > 0;
+  const big = ruleTypeValue(scope) === 'big';
+  const lock = fixed || big;
   const from = document.getElementById(ruleFieldId(scope, 'from'));
   const extra = document.getElementById(ruleFieldId(scope, 'extra'));
   if (from) from.disabled = lock;
@@ -5263,7 +5281,7 @@ function ruleCardHtml(rule) {
   const fixed = !!rule.fixed;
   const big = rule.class_type === 'big';
   const amount = Number(rule.amount) || 0;
-  const lock = fixed || big || amount > 0;
+  const lock = fixed || big;
   const used = ruleUsage(rule.id);
   const usedHtml = used ? '使用中：<b>' + used + '</b> 节课' : '还没被使用';
   return '<article class="rule-card" data-id="' + id + '">' +
@@ -5271,16 +5289,11 @@ function ruleCardHtml(rule) {
       '<label class="field"><span>规则名</span>' +
         '<input type="text" id="rule-name-' + id + '" value="' + esc(rule.name) + '" maxlength="24" autocomplete="off">' +
       '</label>' +
-      '<label class="field"><span>每节课金额（元，可空）</span>' +
+      '<label class="field"><span>每小时金额（元，可空）</span>' +
         '<input type="number" min="0" step="0.01" id="rule-amount-' + id + '" value="' + (amount ? esc(amount) : '') +
-          '" placeholder="留空 = 按单价×时长" oninput="syncRuleInputs(\'' + id + '\')">' +
+          '" placeholder="留空 = 用年级段单价" oninput="syncRuleInputs(\'' + id + '\')">' +
       '</label>' +
-      '<label class="field"><span>班型</span>' +
-        '<select id="rule-type-' + id + '" onchange="syncRuleInputs(\'' + id + '\')">' +
-          '<option value="small"' + (big ? '' : ' selected') + '>小班课</option>' +
-          '<option value="big"' + (big ? ' selected' : '') + '>大班课</option>' +
-        '</select>' +
-      '</label>' +
+      '<div class="field"><span>班型</span>' + ruleTypeSegHtml(id, rule.class_type) + '</div>' +
       '<label class="check-field"><input type="checkbox" id="rule-fixed-' + id + '"' + (fixed ? ' checked' : '') +
         ' onchange="syncRuleInputs(\'' + id + '\')"> 课时费固定</label>' +
       '<div class="field" style="grid-column:span 2"><span>人头加价</span><span class="nums">' +
@@ -5354,14 +5367,14 @@ function ruleFromInputs(scope) {
   const read = function (name) { return document.getElementById(ruleFieldId(scope, name)); };
   const nameInput = read('name');
   const fixedBox = read('fixed');
-  const typeBox = read('type');
+
   const amountBox = read('amount');
   const fromBox = read('from');
   const extraBox = read('extra');
   return {
     name: String((nameInput && nameInput.value) || '').trim(),
     fixed: !!(fixedBox && fixedBox.checked),
-    class_type: (typeBox && typeBox.value) === 'big' ? 'big' : 'small',
+    class_type: ruleTypeValue(scope),
     amount: Number((amountBox && amountBox.value) || 0) || 0,
     start_from: Number((fromBox && fromBox.value) || 1) || 1,
     extra_per_student: Number((extraBox && extraBox.value) || 0) || 0
