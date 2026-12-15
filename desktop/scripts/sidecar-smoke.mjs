@@ -209,11 +209,27 @@ try {
     JSON.stringify(defaultSayBody).slice(0, 240),
   );
 
+  // 「佚名」是正常学生名，不能被人名清洗吃掉
+  const anonRes = await fetch(`${handle.baseUrl}/api/tool`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      name: "add_lesson_text",
+      arguments: { text: "11月30号上午9点到10点 数学 佚名 初二" },
+    }),
+  });
+  const anonBody = await anonRes.json();
+  check(
+    "佚名也能记进去",
+    anonRes.ok && anonBody.ok && (anonBody.records || [])[0]?.students?.join() === "佚名",
+    JSON.stringify(anonBody).slice(0, 240),
+  );
+
   const lessonsFile = path.join(tmp, "data", "lessons.json");
   check("数据已落盘", existsSync(lessonsFile));
   if (existsSync(lessonsFile)) {
     const payload = JSON.parse(readFileSync(lessonsFile, "utf8"));
-    check("记录条数", (payload.records || []).length === 3, String((payload.records || []).length));
+    check("记录条数", (payload.records || []).length === 4, String((payload.records || []).length));
     check(
       "规则写在记录里",
       (payload.records || []).some((rec) => rec.rule === gradedRule.id),

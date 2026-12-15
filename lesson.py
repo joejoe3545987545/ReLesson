@@ -2084,10 +2084,14 @@ _LESSON_TIME_RE = re.compile(
 )
 _LESSON_STOP_WORDS = (
     "教了", "教我", "教", "给", "帮", "上课", "补课", "辅导", "一共", "今天", "上午",
-    "下午", "晚上", "中午", "早上", "凌晨", "傍晚", "的", "了", "学生", "同学", "名",
-    "个", "位", "和", "跟", "与", "及", "课", "节", "小时", "分钟", "从", "到", "在",
+    "下午", "晚上", "中午", "早上", "凌晨", "傍晚", "的", "了", "学生", "同学",
+    "和", "跟", "与", "及", "课", "节", "小时", "分钟", "从", "到", "在",
     "家", "线上", "线下", "上课了", "补",
 )
+# 数词 + 量词不算人名：「两名」「3位」「一个」先把整段抹掉
+_LESSON_COUNTER_RE = re.compile(r"[0-9零一二三四五六七八九十几两]+\s*[名位个]")
+# 这些是合法的学生名，不能被当成占位词拆掉（「佚名」里的「名」曾经被量词规则吃掉）
+_LESSON_PROTECTED_NAMES = ("佚名", "匿名")
 _LESSON_GRADE_SORTED = sorted(GRADE_TOKENS, key=len, reverse=True)
 # 人名分隔符：顿号/逗号/空白/连词/斜杠/各种括号与引号。
 # 括号必须算分隔符：「毛俊杰(初三)」去掉年级后剩下「毛俊杰(」，
@@ -2125,15 +2129,24 @@ def _lesson_subject_in(text: str) -> tuple[str, int]:
 def _lesson_names(text: str) -> list[str]:
     """从「教了张三和李四」里抠出名字（已提前删掉日期/时间/科目/年级）。"""
     rest = text
+    # 「佚名」「匿名」先用私用区占位符保护起来，等过完量词/停用词清洗再还原
+    protected: dict[str, str] = {}
+    for index, word in enumerate(_LESSON_PROTECTED_NAMES):
+        token = chr(0xE000 + index)
+        if word in rest:
+            rest = rest.replace(word, token)
+            protected[token] = word
+    rest = _LESSON_COUNTER_RE.sub(" ", rest)
     for word in _LESSON_STOP_WORDS:
         rest = rest.replace(word, " ")
     # 括号也要当分隔符：「毛俊杰(初三)」里年级被抹掉后会剩下光秃秃的括号，
     # 不拆开的话整段「毛俊杰(」都过不了纯中文的人名校验。
     chunks = [chunk.strip() for chunk in _LESSON_NAME_SPLIT_RE.split(rest) if chunk.strip()]
-    names = [
-        chunk for chunk in chunks
-        if 2 <= len(chunk) <= 4 and re.fullmatch(r"[\u4e00-\u9fa5]+", chunk)
-    ]
+    names: list[str] = []
+    for chunk in chunks:
+        restored = "".join(protected.get(char, char) for char in chunk)
+        if 2 <= len(restored) <= 4 and re.fullmatch(r"[\u4e00-\u9fa5]+", restored):
+            names.append(restored)
     return names
 
 
