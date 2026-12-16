@@ -783,6 +783,63 @@ def run() -> bool:
         check("课时：识别后写进库", len(say_db["records"]) == 1 and records[0]["id"] == "L20261103-01", str(records))
         check("课时：识别后能算价", lesson.compute_price(records[0], pricing)["total"] > 0)
 
+        items, warns = lesson.parse_lesson_text("11月3号下午2点到3点半 张三 初二 李四 初三 英语", base)
+        check(
+            "课时：混年级的学生仍是一节",
+            len(items) == 1 and items[0]["students"] == ["张三", "李四"]
+            and items[0]["grade"] == "初二" and items[0]["subject"] == "英语",
+            str(items),
+        )
+        check(
+            "课时：混年级提示不再要求拆条",
+            any("多个年级" in w and "合在同一条" in w and "分开" not in w for w in warns),
+            str(warns),
+        )
+        slot_db = lesson.empty_db()
+        slot_first, _ = lesson.add_lessons_from_text(
+            slot_db, "11月3号下午2点到3点半 张三 初二 英语", base
+        )
+        slot_second, slot_warns = lesson.add_lessons_from_text(
+            slot_db, "11月3号下午2点到3点半 李四 初三 英语", base
+        )
+        check(
+            "课时：同时间段同科目合并学生",
+            len(slot_db["records"]) == 1
+            and slot_db["records"][0]["students"] == ["张三", "李四"]
+            and slot_second[0]["id"] == slot_first[0]["id"],
+            str(slot_db["records"]),
+        )
+        check(
+            "课时：合并保留最早年级并提示",
+            slot_db["records"][0]["grade"] == "初二"
+            and any("并入" in w for w in slot_warns)
+            and any("最早记的年级" in w for w in slot_warns),
+            str(slot_warns),
+        )
+        slot_third, slot_warns = lesson.add_lessons_from_text(
+            slot_db, "11月3号下午2点到3点半 张三 初二 英语", base
+        )
+        check(
+            "课时：同一时间段同一学生不重复记",
+            len(slot_db["records"]) == 1 and len(slot_db["records"][0]["students"]) == 2
+            and slot_third[0]["id"] == slot_first[0]["id"]
+            and any("没有重复记" in w for w in slot_warns),
+            str(slot_db["records"]) + str(slot_warns),
+        )
+        once_db = lesson.empty_db()
+        once_records, once_warns = lesson.add_lessons_from_text(
+            once_db,
+            "11月3号下午2点到3点半张三初二英语，11月3号下午2点到3点半李四初二英语",
+            base,
+        )
+        check(
+            "课时：一句话重复同一时间段也合并",
+            len(once_db["records"]) == 1
+            and once_db["records"][0]["students"] == ["张三", "李四"]
+            and len(once_records) == 1,
+            str(once_db["records"]) + str(once_warns),
+        )
+
         print("[17] 中文数字（八点到十点）")
         check("中文时间：八点到十点", lesson.parse_time_range("八点到十点") == ("08:00", "10:00"))
         check("中文时间：下午两点到三点半", lesson.parse_time_range("下午两点到三点半") == ("14:00", "15:30"))
@@ -1000,6 +1057,16 @@ def run() -> bool:
             status, body = http_post("/api/tool", {"name": "add_lesson_text", "arguments": {"text": "11月26号下午2点到4点 数学 张三 初二"}}, {"X-ReLesson-Token": "t0k"})
             added = json.loads(body)
             check("工具：一句话加课时", status == 200 and added["ok"] and len(added["records"]) == 1, body[:120])
+            status, body = http_post("/api/tool", {"name": "add_lesson_text", "arguments": {"text": "11月26号下午2点到4点 数学 李四 初二"}}, {"X-ReLesson-Token": "t0k"})
+            merged_add = json.loads(body)
+            check(
+                "工具：同一时段同一科目分两次记会合并",
+                status == 200 and len(merged_add["records"]) == 1
+                and merged_add["records"][0]["students"] == ["张三", "李四"]
+                and merged_add["records"][0]["id"] == added["records"][0]["id"]
+                and any("并入" in w for w in merged_add["warnings"]),
+                body[:240],
+            )
             status, body = http_post("/api/tool", {"name": "list_lessons", "arguments": {}}, {"X-ReLesson-Token": "t0k"})
             listed = json.loads(body)
             check("工具：列课时", status == 200 and len(listed["records"]) == 1)

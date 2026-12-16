@@ -171,6 +171,28 @@ const preview = (matches, message) => ({
   check('没东西可删不弹确认框', confirmBox.style.display === 'none', String(confirmBox.style.display));
 }
 
+// 7. 同一节课的学生被后端并进已有记录：前端必须按 id 更新，不能重复 push 一条
+{
+  const { sandbox, input, calls } = loadBlock();
+  const existing = {
+    id: 'L20261103-01', date: '2026-11-03', start: '14:00', end: '15:30',
+    subject: '英语', students: ['张三'], grade: '初二', note: '',
+  };
+  sandbox.DATA.records.push(existing);
+  sandbox.byDate.set('2026-11-03', [existing]);
+  input.value = '11月3号下午2点到3点半 李四 初二 英语';
+  calls.response = {
+    ok: true, message: '同一时间段的 1 节已并入新的学生', warnings: ['同一时间段已有这节课（L20261103-01），已把 李四 并入，共 2 人'],
+    records: [{ ...existing, students: ['张三', '李四'] }],
+  };
+  sandbox.sayLesson();
+  await tick();
+  check('合并学生后不重复加一条', sandbox.DATA.records.length === 1, JSON.stringify(sandbox.DATA.records));
+  check('合并学生后学生名单更新', sandbox.DATA.records[0].students.length === 2, JSON.stringify(sandbox.DATA.records[0]));
+  check('合并学生后 byDate 也只有一条', sandbox.byDate.get('2026-11-03').length === 1, JSON.stringify(sandbox.byDate.get('2026-11-03')));
+  check('合并学生提示弹出来', calls.toasts.some((t) => t.indexOf('并入新的学生') >= 0), String(calls.toasts));
+}
+
 console.log('');
 console.log(passed + ' passed, ' + failures.length + ' failed');
 if (failures.length) {

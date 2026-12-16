@@ -2239,7 +2239,8 @@ def parse_lesson_text(text: str, today: date | None = None) -> tuple[list[dict],
         others = sorted({normalize_grade(t) for t in _LESSON_GRADE_SORTED if t in seg} - {grade})
         if others:
             warnings.append(
-                f"「{seg}」里有多个年级（{'/'.join([grade] + others)}），这条按「{grade}」记；不同年级请分开录入"
+                f"「{seg}」里有多个年级（{'/'.join([grade] + others)}），这节按最先出现的「{grade}」记；"
+                "一起上课的学生都合在同一条课里"
             )
 
         chars = list(seg)
@@ -2271,11 +2272,60 @@ def parse_lesson_text(text: str, today: date | None = None) -> tuple[list[dict],
     return items, warnings
 
 
+def _same_lesson_slot(record: dict, item: dict) -> bool:
+    """同一天、同一时间段、同一科目 = 同一节课（学生/年级不同也算同一节）。"""
+    return (
+        str(record.get("date", "")) == str(item.get("date", ""))
+        and str(record.get("start", "")) == str(item.get("start", ""))
+        and str(record.get("end", "")) == str(item.get("end", ""))
+        and str(record.get("subject", "")) == str(item.get("subject", ""))
+    )
+
+
 def add_lessons_from_text(db: dict, text: str, today: date | None = None, force: bool = False, rule=None):
-    """一句话 → 多条课时记录，直接写进 db（调用方负责保存）。"""
+    """一句话 → 课时记录，直接写进 db（调用方负责保存）。
+
+    同一节课（同一天 + 同一时间段 + 同一科目）的多名学生只算一条：
+    - 对话助手按学生/年级分多次调用时，后一次的学生并进已有记录；
+    - 一句话里重复写了同一个时间段（只要日期和科目相同）也并进同一条。
+    以前不同学生同时段是「各记一条、只给警告」，会把同一节课拆成多门课。
+    """
     items, warnings = parse_lesson_text(text, today)
     records: list[dict] = []
+    seen_ids: set[str] = set()
     for item in items:
+        existing = next(
+            (rec for rec in db.get("records", []) if _same_lesson_slot(rec, item)),
+            None,
+        )
+        if existing is not None:
+            current = list(existing.get("students") or [])
+            added = [name for name in item["students"] if name not in current]
+            if added:
+                existing["students"] = current + added
+                existing["updated_at"] = now_iso()
+                warnings.append(
+                    f"同一时间段已有这节课（{existing.get('id')}），已把 {'、'.join(added)} 并入，"
+                    f"共 {len(existing['students'])} 人"
+                )
+                item_grade = str(item.get("grade") or "")
+                existing_grade = str(existing.get("grade") or "")
+                if item_grade and not existing_grade:
+                    existing["grade"] = item_grade
+                elif item_grade and existing_grade and item_grade != existing_grade:
+                    warnings.append(
+                        f"这节按最早记的年级「{existing_grade}」算，"
+                        f"{'、'.join(added)} 的「{item_grade}」不再单独成课"
+                    )
+            else:
+                warnings.append(
+                    f"同一时间段的这节课已经记过了（{existing.get('id')}），没有重复记"
+                )
+            if existing.get("id") not in seen_ids:
+                seen_ids.add(existing.get("id"))
+                records.append(existing)
+            continue
+
         record, more = add_record(
             db,
             item["date"],
@@ -2288,9 +2338,33 @@ def add_lessons_from_text(db: dict, text: str, today: date | None = None, force:
             force=force,
             rule=rule,
         )
-        records.append(record)
         warnings.extend(more)
+        if record.get("id") not in seen_ids:
+            seen_ids.add(record.get("id"))
+            records.append(record)
     return records, warnings
+
+
+def lesson_add_message(before: dict, records: list[dict]) -> str:
+    """一句话记课后的提示语：分清「新记了」和「并进同一时间段已有的课」。"""
+    added = [rec for rec in records if str(rec.get("id")) not in before]
+    merged = [rec for rec in records if str(rec.get("id")) in before]
+    changed = [
+        rec for rec in merged
+        if before.get(str(rec.get("id"))) != list(rec.get("students") or [])
+    ]
+    unchanged = [
+        rec for rec in merged
+        if before.get(str(rec.get("id"))) == list(rec.get("students") or [])
+    ]
+    parts: list[str] = []
+    if added:
+        parts.append(f"记好了 {len(added)} 节")
+    if changed:
+        parts.append(f"同一时间段的 {len(changed)} 节已并入新的学生")
+    if unchanged:
+        parts.append(f"同一时间段的 {len(unchanged)} 节已经记过，没有重复记")
+    return "；".join(parts) or "记好了"
 
 
 # --------------------------------------------------------------------------
@@ -4870,10 +4944,18 @@ function lessonSayDone(result) {
   if (body.ok) {
     const added = body.records || [];
     added.forEach(function (record) {
-      DATA.records.push(record);
+      const index = DATA.records.findIndex(function (item) { return item.id === record.id; });
+      if (index >= 0) DATA.records[index] = record;
+      else DATA.records.push(record);
+    });
+    byDate.clear();
+    DATA.records.forEach(function (record) {
       if (!byDate.has(record.date)) byDate.set(record.date, []);
       byDate.get(record.date).push(record);
-      byDate.get(record.date).sort(function (a, b) {
+    });
+    DATA.records.forEach(function (record) {
+      const list = byDate.get(record.date);
+      if (list) list.sort(function (a, b) {
         return a.start.localeCompare(b.start) || a.end.localeCompare(b.end);
       });
     });
@@ -7052,6 +7134,8 @@ class _LessonHandler(BaseHTTPRequestHandler):
                     },
                 )
                 return
+            before = {str(rec.get("id")): list(rec.get("students") or [])
+                      for rec in db.get("records", [])}
             records, warnings = add_lessons_from_text(
                 db, text, force=bool(payload.get("force")), rule=default_rule_of(pricing)
             )
@@ -7059,6 +7143,7 @@ class _LessonHandler(BaseHTTPRequestHandler):
             days = sorted({date.fromisoformat(record["date"]) for record in records})
             exports = refresh_exports(db, days, self.export_dir, self.gallery_file, pricing)
             warnings.extend(exports.get("warnings", []))
+            message = lesson_add_message(before, records)
         except LessonError as exc:
             self._send_json(400, {"ok": False, "error": str(exc)})
             return
@@ -7069,7 +7154,7 @@ class _LessonHandler(BaseHTTPRequestHandler):
             200,
             {
                 "ok": True,
-                "message": f"记好了 {len(records)} 节",
+                "message": message,
                 "records": records,
                 "prices": {record["id"]: compute_price(record, pricing) for record in records},
                 "warnings": warnings,
@@ -7704,6 +7789,8 @@ def run_tool(
 
     if name == "add_lesson_text":
         db = load_db(data_dir)
+        before = {str(rec.get("id")): list(rec.get("students") or [])
+                  for rec in db.get("records", [])}
         records, warnings = add_lessons_from_text(
             db,
             str(args.get("text") or ""),
@@ -7715,6 +7802,7 @@ def run_tool(
         refresh_exports(db, days, export_dir, gallery_file, pricing, teacher=teacher)
         return {
             "ok": True,
+            "message": lesson_add_message(before, records),
             "records": records,
             "prices": {str(rec.get("id")): compute_price(rec, pricing) for rec in records},
             "warnings": warnings,

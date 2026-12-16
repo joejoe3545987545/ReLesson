@@ -32,7 +32,8 @@ const check = (name, ok, extra = "") => {
   }
 };
 
-// 假的模型服务：第一轮要求调用 add_lesson_text，第二轮给出结论
+// 假的模型服务：第一轮模拟「按学生拆成两次工具调用」，第二轮给出结论。
+// 同一个时间段（14:00-15:00 数学）的两名同学必须被后端合成一条记录。
 const calls = [];
 let requestCount = 0;
 const realFetch = globalThis.fetch;
@@ -57,6 +58,14 @@ globalThis.fetch = async (url, init) => {
                       arguments: JSON.stringify({ text: "11月26号下午2点到3点 数学 张三 初二" }),
                     },
                   },
+                  {
+                    id: "call_2",
+                    type: "function",
+                    function: {
+                      name: "add_lesson_text",
+                      arguments: JSON.stringify({ text: "11月26号下午2点到3点 数学 李四 初三" }),
+                    },
+                  },
                 ],
               },
             },
@@ -66,7 +75,7 @@ globalThis.fetch = async (url, init) => {
       );
     }
     return new Response(
-      JSON.stringify({ choices: [{ message: { content: "记好了：11月26号 14:00-15:00 数学 张三。" } }] }),
+      JSON.stringify({ choices: [{ message: { content: "记好了：11月26号 14:00-15:00 数学 张三、李四（同一节课）。" } }] }),
       { status: 200, headers: { "Content-Type": "application/json" } },
     );
   }
@@ -108,6 +117,12 @@ try {
   const toolMessage = calls[1].messages.find((m) => m.role === "tool");
   check("工具结果回灌给模型", Boolean(toolMessage) && toolMessage.content.includes("records"), String(toolMessage?.content).slice(0, 80));
   check("首轮请求的工具配对正确", toolPairsValid(calls[0].messages));
+  const toolMessages = calls[1].messages.filter((m) => m.role === "tool");
+  check(
+    "模型拆成两次调用，后端返回合并提示",
+    toolMessages.length === 2 && toolMessages[1].content.includes("并入"),
+    toolMessages.map((m) => m.content).join(" | ").slice(0, 260),
+  );
 
   // 第二轮：带着上一轮历史继续问。旧实现会把 assistant.tool_calls 过滤掉只留 tool 消息，
   // 接口直接 400：Messages with role 'tool' must be a response to a preceding message with 'tool_calls'。
@@ -133,6 +148,11 @@ try {
   const records = existsSync(lessonsFile) ? JSON.parse(readFileSync(lessonsFile, "utf8")).records : [];
   check("记录条数 1", records.length === 1, String(records.length));
   check("内容正确", records[0]?.subject === "数学" && records[0]?.date === "2026-11-26", JSON.stringify(records[0] || {}).slice(0, 120));
+  check(
+    "同一节课的两名学生合在一条记录",
+    records[0]?.students?.join(",") === "张三,李四" && records[0]?.grade === "初二",
+    JSON.stringify(records[0] || {}).slice(0, 160),
+  );
 } finally {
   globalThis.fetch = realFetch;
   await handle.close();
